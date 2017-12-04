@@ -225,7 +225,7 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
 		       sg_cpu->iowait_boost_max);
 }
 
-static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
+static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, bool stale)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
 	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
@@ -233,7 +233,7 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 
 	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
 	boost = sugov_iowait_apply(sg_cpu, sg_cpu->max);
-	util = cpu_util_cfs_boost(rq);
+	util = stale ? 0 : cpu_util_cfs_boost(rq);
 	util = effective_cpu_util(rq, util, sg_cpu->max, &limits);
 	sg_cpu->bw_min = limits.min;
 
@@ -322,7 +322,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	busy = sched_use_pelt() && !sg_policy->need_freq_update &&
 	       sugov_cpu_is_busy(sg_cpu);
 
-	util = sugov_get_util(sg_cpu);
+	util = sugov_get_util(sg_cpu, false);
 	max = sg_cpu->max;
 	next_f = get_next_freq(sg_policy, util, max);
 
@@ -346,23 +346,20 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long j_util, j_max;
-		s64 delta_ns;
+		bool stale = (s64)(time - j_sg_cpu->last_update) > stale_ns;
 
-		/*
-		 * If the CPU utilization was last updated before the previous
-		 * frequency update and the time elapsed between the last update
-		 * of the CPU utilization and the last frequency update is long
-		 * enough, don't take the CPU into account as it probably is
-		 * idle now (and clear iowait_boost for it).
-		 */
-		delta_ns = time - j_sg_cpu->last_update;
-		if (delta_ns > stale_ns) {
+		/* DL bandwidth remains valid even when CFS updates stop. */
+		if (stale) {
+			struct rq *rq = cpu_rq(j);
+
 			j_sg_cpu->iowait_boost = 0;
 			j_sg_cpu->iowait_boost_pending = false;
-			continue;
+			if (!sched_use_pelt() ||
+			    (!cpu_bw_dl(rq) && !cpu_util_dl(rq)))
+				continue;
 		}
 
-		j_util = sugov_get_util(j_sg_cpu);
+		j_util = sugov_get_util(j_sg_cpu, stale);
 		j_max = j_sg_cpu->max;
 		if (j_util * max > j_max * util) {
 			util = j_util;
