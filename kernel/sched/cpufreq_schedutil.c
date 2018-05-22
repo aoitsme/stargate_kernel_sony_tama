@@ -196,7 +196,43 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
-static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
+/* Restart from the minimum OPP after a tick without CPU updates. */
+static bool sugov_iowait_reset(struct sugov_cpu *sg_cpu, u64 time, bool boost)
+{
+	s64 delta_ns = time - sg_cpu->last_update;
+
+	if (delta_ns <= TICK_NSEC &&
+	    READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_enable))
+		return false;
+
+	sg_cpu->iowait_boost = boost ? sg_cpu->sg_policy->policy->min : 0;
+	sg_cpu->iowait_boost_pending = boost;
+	return true;
+}
+
+/* Double the boost at most once between two utilization samples. */
+static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
+			       unsigned int flags)
+{
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+	bool boost = (flags & SCHED_CPUFREQ_IOWAIT) &&
+		     READ_ONCE(sg_policy->tunables->iowait_boost_enable);
+
+	if (sg_cpu->iowait_boost && sugov_iowait_reset(sg_cpu, time, boost))
+		return;
+	if (!boost || sg_cpu->iowait_boost_pending)
+		return;
+
+	sg_cpu->iowait_boost_pending = true;
+	if (sg_cpu->iowait_boost)
+		sg_cpu->iowait_boost = min(sg_cpu->iowait_boost << 1,
+					   sg_cpu->iowait_boost_max);
+	else
+		sg_cpu->iowait_boost = sg_policy->policy->min;
+}
+
+/* Consume a pending boost or halve it if no new I/O wakeup arrived. */
+static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 				       unsigned long capacity)
 {
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
@@ -204,11 +240,9 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
 	if (!sg_cpu->iowait_boost)
 		return 0;
 
-	if (!sg_policy->tunables->iowait_boost_enable) {
-		sg_cpu->iowait_boost = 0;
-		sg_cpu->iowait_boost_pending = false;
+	/* A sibling can sample this CPU without an update on it. */
+	if (sugov_iowait_reset(sg_cpu, time, false))
 		return 0;
-	}
 
 	if (sg_cpu->iowait_boost_pending) {
 		sg_cpu->iowait_boost_pending = false;
@@ -225,53 +259,20 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
 		       sg_cpu->iowait_boost_max);
 }
 
-static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, bool stale)
+static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time,
+				    bool stale)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
 	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
 	unsigned long util, boost;
 
 	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
-	boost = sugov_iowait_apply(sg_cpu, sg_cpu->max);
+	boost = sugov_iowait_apply(sg_cpu, time, sg_cpu->max);
 	util = stale ? 0 : cpu_util_cfs_boost(rq);
 	util = effective_cpu_util(rq, util, sg_cpu->max, &limits);
 	sg_cpu->bw_min = limits.min;
 
 	return sugov_effective_cpu_perf(max(util, boost), limits);
-}
-
-static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
-				   unsigned int flags)
-{
-	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-
-	if (!sg_policy->tunables->iowait_boost_enable)
-		return;
-
-	/* Reset the boost after an idle interval. */
-	if (sg_cpu->iowait_boost) {
-		s64 delta_ns = time - sg_cpu->last_update;
-
-		if (delta_ns > TICK_NSEC) {
-			sg_cpu->iowait_boost = 0;
-			sg_cpu->iowait_boost_pending = false;
-		}
-	}
-
-	if (flags & SCHED_CPUFREQ_IOWAIT) {
-		if (sg_cpu->iowait_boost_pending)
-			return;
-
-		sg_cpu->iowait_boost_pending = true;
-
-		if (sg_cpu->iowait_boost) {
-			sg_cpu->iowait_boost <<= 1;
-			if (sg_cpu->iowait_boost > sg_cpu->iowait_boost_max)
-				sg_cpu->iowait_boost = sg_cpu->iowait_boost_max;
-		} else {
-			sg_cpu->iowait_boost = sg_cpu->sg_policy->policy->min;
-		}
-	}
 }
 
 #ifdef CONFIG_NO_HZ_COMMON
@@ -310,7 +311,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	if (flags & SCHED_CPUFREQ_PL)
 		return;
 
-	sugov_set_iowait_boost(sg_cpu, time, flags);
+	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
@@ -322,7 +323,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	busy = sched_use_pelt() && !sg_policy->need_freq_update &&
 	       sugov_cpu_is_busy(sg_cpu);
 
-	util = sugov_get_util(sg_cpu, false);
+	util = sugov_get_util(sg_cpu, time, false);
 	max = sg_cpu->max;
 	next_f = get_next_freq(sg_policy, util, max);
 
@@ -352,14 +353,12 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		if (stale) {
 			struct rq *rq = cpu_rq(j);
 
-			j_sg_cpu->iowait_boost = 0;
-			j_sg_cpu->iowait_boost_pending = false;
 			if (!sched_use_pelt() ||
 			    (!cpu_bw_dl(rq) && !cpu_util_dl(rq)))
 				continue;
 		}
 
-		j_util = sugov_get_util(j_sg_cpu, stale);
+		j_util = sugov_get_util(j_sg_cpu, time, stale);
 		j_max = j_sg_cpu->max;
 		if (j_util * max > j_max * util) {
 			util = j_util;
@@ -384,7 +383,7 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
 
-	sugov_set_iowait_boost(sg_cpu, time, flags);
+	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
 	if (sugov_should_update_freq(sg_policy, time)) {
@@ -509,7 +508,8 @@ static ssize_t iowait_boost_enable_show(struct gov_attr_set *attr_set,
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->iowait_boost_enable);
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(tunables->iowait_boost_enable));
 }
 
 static ssize_t iowait_boost_enable_store(struct gov_attr_set *attr_set,
@@ -521,7 +521,7 @@ static ssize_t iowait_boost_enable_store(struct gov_attr_set *attr_set,
 	if (kstrtobool(buf, &enable))
 		return -EINVAL;
 
-	tunables->iowait_boost_enable = enable;
+	WRITE_ONCE(tunables->iowait_boost_enable, enable);
 
 	return count;
 }
