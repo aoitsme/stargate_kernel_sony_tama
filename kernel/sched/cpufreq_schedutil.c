@@ -32,7 +32,7 @@ struct sugov_policy {
 	struct sugov_tunables *tunables;
 	struct list_head tunables_hook;
 
-	raw_spinlock_t update_lock;  /* For shared policies */
+	raw_spinlock_t update_lock;
 	u64 last_freq_update_time;
 	s64 min_rate_limit_ns;
 	s64 up_rate_delay_ns;
@@ -50,6 +50,7 @@ struct sugov_policy {
 
 	bool limits_changed;
 	bool need_freq_update;
+	bool shared;
 };
 
 struct sugov_cpu {
@@ -80,22 +81,7 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 {
 	s64 delta_ns;
 
-	/*
-	 * Since cpufreq_update_util() is called with rq->lock held for
-	 * the @target_cpu, our per-cpu data is fully serialized.
-	 *
-	 * However, drivers cannot in general deal with cross-cpu
-	 * requests, so while get_next_freq() will work, our
-	 * sugov_update_commit() call may not for the fast switching platforms.
-	 *
-	 * Hence stop here for remote requests if they aren't supported
-	 * by the hardware, as calculating the frequency is pointless if
-	 * we cannot in fact act on it.
-	 *
-	 * For the slow switching platforms, the kthread is always scheduled on
-	 * the right set of CPUs and any CPU can find the next frequency and
-	 * schedule the kthread.
-	 */
+	/* Only the fast path has to change frequency on the calling CPU. */
 	if (sg_policy->policy->fast_switch_enabled &&
 	    !cpufreq_can_do_remote_dvfs(sg_policy->policy))
 		return false;
@@ -161,13 +147,8 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 
 		policy->cur = next_freq;
 		trace_cpu_frequency(next_freq, smp_processor_id());
-	} else {
-		/* Shared policy updates already hold update_lock. */
-		if (policy_is_shared(policy)) {
-			if (sg_policy->work_in_progress)
-				return;
-			sg_policy->work_in_progress = true;
-		}
+	} else if (!sg_policy->work_in_progress) {
+		sg_policy->work_in_progress = true;
 		sched_irq_work_queue(&sg_policy->irq_work);
 	}
 }
@@ -301,25 +282,12 @@ static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu,
 		sg_policy->limits_changed = true;
 }
 
-static void sugov_update_single(struct update_util_data *hook, u64 time,
-				unsigned int flags)
+static unsigned int sugov_next_freq_single(struct sugov_cpu *sg_cpu, u64 time)
 {
-	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned long util, max;
 	unsigned int next_f;
 	bool busy;
-
-	if (flags & SCHED_CPUFREQ_PL)
-		return;
-
-	sugov_iowait_boost(sg_cpu, time, flags);
-	sg_cpu->last_update = time;
-
-	ignore_dl_rate_limit(sg_cpu, sg_policy);
-
-	if (!sugov_should_update_freq(sg_policy, time))
-		return;
 
 	/* Limits may have changed, don't skip frequency update */
 	busy = sched_use_pelt() && !sg_policy->need_freq_update &&
@@ -336,7 +304,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		sg_policy->cached_raw_freq = UINT_MAX;
 	}
 
-	sugov_update_commit(sg_policy, time, next_f);
+	return next_f;
 }
 
 static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
@@ -367,8 +335,8 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	return get_next_freq(sg_policy, util, max);
 }
 
-static void sugov_update_shared(struct update_util_data *hook, u64 time,
-				unsigned int flags)
+static void sugov_update(struct update_util_data *hook, u64 time,
+			 unsigned int flags)
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
@@ -377,6 +345,7 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	if (flags & SCHED_CPUFREQ_PL)
 		return;
 
+	/* Single-CPU policies also share state with the worker. */
 	raw_spin_lock(&sg_policy->update_lock);
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
@@ -385,7 +354,10 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	sg_cpu->last_update = time;
 
 	if (sugov_should_update_freq(sg_policy, time)) {
-		next_f = sugov_next_freq_shared(sg_cpu, time);
+		if (sg_policy->shared)
+			next_f = sugov_next_freq_shared(sg_cpu, time);
+		else
+			next_f = sugov_next_freq_single(sg_cpu, time);
 		sugov_update_commit(sg_policy, time, next_f);
 	}
 
@@ -404,7 +376,7 @@ static void sugov_work(struct kthread_work *work)
 	 * arriving after the snapshot must queue another worker run.
 	 */
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
-	freq = READ_ONCE(sg_policy->next_freq);
+	freq = sg_policy->next_freq;
 	sg_policy->work_in_progress = false;
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
@@ -804,6 +776,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 		sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
 	update_min_rate_limit_ns(sg_policy);
 	sg_policy->last_freq_update_time = 0;
+	sg_policy->shared = policy_is_shared(policy);
 	sg_policy->next_freq = 0;
 	sg_policy->work_in_progress = false;
 	sg_policy->limits_changed = false;
@@ -824,9 +797,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
 
 		cpufreq_add_update_util_hook(cpu, &sg_cpu->update_util,
-					     policy_is_shared(policy) ?
-							sugov_update_shared :
-							sugov_update_single);
+					     sugov_update);
 	}
 	return 0;
 }
@@ -858,12 +829,14 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		cpufreq_policy_apply_limits(policy);
 		mutex_unlock(&sg_policy->work_lock);
 	} else {
+		raw_spin_lock_irq(&sg_policy->update_lock);
 		ret = cpufreq_policy_apply_limits_fast(policy);
 		if (ret && policy->cur != ret) {
 			policy->cur = ret;
 			for_each_cpu(cpu, policy->cpus)
 				trace_cpu_frequency(ret, cpu);
 		}
+		raw_spin_unlock_irq(&sg_policy->update_lock);
 	}
 
 	sg_policy->limits_changed = true;
