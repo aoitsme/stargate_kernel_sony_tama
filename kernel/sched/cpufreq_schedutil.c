@@ -72,7 +72,6 @@ struct sugov_cpu {
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
-static unsigned int stale_ns;
 static DEFINE_PER_CPU(struct sugov_tunables *, cached_tunables);
 
 /************************ Governor internals ***********************/
@@ -259,8 +258,7 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 		       sg_cpu->iowait_boost_max);
 }
 
-static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time,
-				    bool stale)
+static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
 	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
@@ -268,7 +266,7 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time,
 
 	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
 	boost = sugov_iowait_apply(sg_cpu, time, sg_cpu->max);
-	util = stale ? 0 : cpu_util_cfs_boost(rq);
+	util = cpu_util_cfs_boost(rq);
 	util = effective_cpu_util(rq, util, sg_cpu->max, &limits);
 	sg_cpu->bw_min = limits.min;
 
@@ -323,7 +321,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	busy = sched_use_pelt() && !sg_policy->need_freq_update &&
 	       sugov_cpu_is_busy(sg_cpu);
 
-	util = sugov_get_util(sg_cpu, time, false);
+	util = sugov_get_util(sg_cpu, time);
 	max = sg_cpu->max;
 	next_f = get_next_freq(sg_policy, util, max);
 
@@ -347,18 +345,14 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long j_util, j_max;
-		bool stale = (s64)(time - j_sg_cpu->last_update) > stale_ns;
+		s64 delta_ns = time - j_sg_cpu->last_update;
 
-		/* DL bandwidth remains valid even when CFS updates stop. */
-		if (stale) {
-			struct rq *rq = cpu_rq(j);
+		/* PELT accounts for blocked FAIR load; only WALT expires. */
+		if (!sched_use_pelt() && delta_ns >
+		    sched_ravg_window + (sched_ravg_window >> 3))
+			continue;
 
-			if (!sched_use_pelt() ||
-			    (!cpu_bw_dl(rq) && !cpu_util_dl(rq)))
-				continue;
-		}
-
-		j_util = sugov_get_util(j_sg_cpu, time, stale);
+		j_util = sugov_get_util(j_sg_cpu, time);
 		j_max = j_sg_cpu->max;
 		if (j_util * max > j_max * util) {
 			util = j_util;
@@ -745,7 +739,6 @@ static int sugov_init(struct cpufreq_policy *policy)
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
-	stale_ns = sched_ravg_window + (sched_ravg_window >> 3);
 
 	sugov_tunables_restore(policy);
 
