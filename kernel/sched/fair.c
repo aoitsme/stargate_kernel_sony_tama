@@ -10632,7 +10632,7 @@ static inline void update_cpu_stats_if_tickless(struct rq *rq) { }
  * @load_idx: Load index of sched_domain of this_cpu for load calc.
  * @local_group: Does group contain this_cpu.
  * @sgs: variable to hold the statistics for this group.
- * @overload: Indicate more than one runnable task for any CPU.
+ * @overload: Indicate pullable load, including a misfit task.
  * @overutilized: Indicate overutilization for any CPU.
  */
 static inline void update_sg_lb_stats(struct lb_env *env,
@@ -10689,8 +10689,10 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 		if (cpu_overutilized(i))
 			*overutilized = true;
 
-		if (!sgs->group_misfit_task && rq->misfit_task)
+		if ((env->sd->flags & SD_ASYM_CPUCAPACITY) && rq->misfit_task) {
 			sgs->group_misfit_task = capacity_of(i);
+			*overload = true;
+		}
 	}
 
 	/* Isolated CPU has no weight */
