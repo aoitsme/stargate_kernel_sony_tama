@@ -762,7 +762,7 @@ struct root_domain {
 	cpumask_var_t span;
 	cpumask_var_t online;
 
-	/* Indicate more than one runnable task for any CPU */
+	/* Pullable load, including a single misfit task on a smaller CPU. */
 	bool overload;
 
 	/* Indicate one or more cpus over-utilized (tipping point) */
