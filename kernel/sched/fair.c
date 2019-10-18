@@ -9805,7 +9805,10 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	/* Record that we found atleast one task that could run on dst_cpu */
 	env->flags &= ~LBF_ALL_PINNED;
 
-	if (energy_aware() && !env->dst_rq->rd->overutilized &&
+	if (env->busiest_group_type == group_misfit_task) {
+		if (task_fits_cpu(p, env->src_cpu))
+			return 0;
+	} else if (energy_aware() && !env->dst_rq->rd->overutilized &&
 	    env->idle == CPU_NEWLY_IDLE &&
 	    !task_in_related_thread_group(p)) {
 		long util_cum_dst, util_cum_src;
@@ -9962,6 +9965,12 @@ redo:
 		if (!can_migrate_task(p, env))
 			goto next;
 
+		/* A misfit balance moves one task irrespective of its weight. */
+		if (env->busiest_group_type == group_misfit_task) {
+			load = 1;
+			goto detach;
+		}
+
 		/*
 		 * Depending of the number of CPUs and tasks and the
 		 * cgroup hierarchy, task_h_load() can return a null
@@ -9988,6 +9997,7 @@ redo:
 			((load / 2) > env->imbalance))
 			goto next;
 
+	detach:
 		detach_task(p, env);
 		list_add(&p->se.group_node, &env->tasks);
 
@@ -10252,7 +10262,7 @@ struct sg_lb_stats {
 	unsigned int group_weight;
 	enum group_type group_type;
 	int group_no_capacity;
-	int group_misfit_task; /* A cpu has a task too big for its capacity */
+	bool group_misfit_task; /* A CPU has a task too big for its capacity */
 #ifdef CONFIG_NUMA_BALANCING
 	unsigned int nr_numa_running;
 	unsigned int nr_preferred_running;
@@ -10692,7 +10702,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 			*overutilized = true;
 
 		if ((env->sd->flags & SD_ASYM_CPUCAPACITY) && rq->misfit_task) {
-			sgs->group_misfit_task = capacity_of(i);
+			sgs->group_misfit_task = true;
 			*overload = true;
 		}
 	}
@@ -11078,6 +11088,11 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
 	local = &sds->local_stat;
 	busiest = &sds->busiest_stat;
 
+	if (busiest->group_type == group_misfit_task) {
+		env->imbalance = 1;
+		return;
+	}
+
 	if (busiest->group_type == group_imbalanced) {
 		/*
 		 * In the group_imb case we cannot rely on group-wide averages
@@ -11095,12 +11110,6 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
 	 */
 	if (busiest->avg_load <= sds->avg_load ||
 	    local->avg_load >= sds->avg_load) {
-		/* Misfitting tasks should be migrated in any case */
-		if (busiest->group_type == group_misfit_task) {
-			env->imbalance = busiest->group_misfit_task;
-			return;
-		}
-
 		/*
 		 * Busiest group is overloaded, local is not, use the spare
 		 * cycles to maximize throughput
@@ -11143,11 +11152,6 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
 		max_pull * busiest->group_capacity,
 		(sds->avg_load - local->avg_load) * local->group_capacity
 	) / SCHED_CAPACITY_SCALE;
-
-	/* Boost imbalance to allow misfit task to be balanced. */
-	if (busiest->group_type == group_misfit_task)
-		env->imbalance = max_t(long, env->imbalance,
-				     busiest->group_misfit_task);
 
 	/*
 	 * if *imbalance is less than the average load per runnable task
