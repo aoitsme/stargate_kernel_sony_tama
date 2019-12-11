@@ -242,7 +242,7 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	util += cpu_util_rt(rq);
 
 #ifdef CONFIG_UCLAMP_TASK
-	util = uclamp_util_with(rq, util, NULL);
+	util = uclamp_rq_util_with(rq, util, NULL);
 #endif
 
 	/*
