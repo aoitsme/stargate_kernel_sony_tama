@@ -7947,6 +7947,37 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 	return cpu;
 }
 
+/* Prefer a fitting idle CPU, or the idle CPU with the most capacity. */
+static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
+				int target)
+{
+	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_idle_mask);
+	unsigned long util, best_cap = 0;
+	int cpu, best_cpu = -1;
+
+	sync_entity_load_avg(&p->se);
+	util = boosted_task_util(p);
+	cpumask_and(cpus, sched_domain_span(sd), tsk_cpus_allowed(p));
+	for_each_cpu_wrap(cpu, cpus, target) {
+		unsigned long cpu_cap;
+
+		if (!cpu_active(cpu) || cpu_isolated(cpu) ||
+		    (!available_idle_cpu(cpu) && !sched_idle_cpu(cpu)))
+			continue;
+
+		cpu_cap = capacity_of(cpu);
+		if (fits_capacity(util, cpu_cap))
+			return cpu;
+
+		if (cpu_cap > best_cap) {
+			best_cap = cpu_cap;
+			best_cpu = cpu;
+		}
+	}
+
+	return best_cpu;
+}
+
 /*
  * Try and locate an idle core/thread in the LLC cache domain.
  */
@@ -7961,6 +7992,13 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 
 	schedstat_inc(p->se.statistics.nr_wakeups_sis_attempts);
 	schedstat_inc(this_rq()->eas_stats.sis_attempts);
+
+	/* A symmetric cpuset may have no asymmetric domain of its own. */
+	sd = rcu_dereference(per_cpu(sd_asym_cpucapacity, target));
+	if (sd) {
+		i = select_idle_capacity(p, sd, target);
+		return i >= 0 ? i : target;
+	}
 
 	if (!sysctl_sched_cstate_aware) {
 		if (available_idle_cpu(target) || sched_idle_cpu(target)) {
