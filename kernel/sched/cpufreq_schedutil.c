@@ -61,8 +61,6 @@ struct sugov_cpu {
 	unsigned long iowait_boost_max;
 	u64 last_update;
 
-	struct sched_walt_cpu_load walt_load;
-
 	/* The fields below are only needed when sharing a policy. */
 	unsigned long bw_dl;
 	unsigned long max;
