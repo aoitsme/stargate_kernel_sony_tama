@@ -210,9 +210,17 @@ DECLARE_PER_CPU(unsigned long, thermal_pressure);
 
 static inline unsigned long topology_get_thermal_pressure(int cpu)
 {
-	return per_cpu(thermal_pressure, cpu);
+	return READ_ONCE(per_cpu(thermal_pressure, cpu));
 }
 
 void arch_set_thermal_pressure(struct cpumask *cpus,
 			       unsigned long th_pressure);
+
+#ifndef arch_scale_thermal_pressure
+static inline unsigned long arch_scale_thermal_pressure(int cpu)
+{
+	return 0;
+}
+#endif
+
 #endif /* _LINUX_TOPOLOGY_H */
