@@ -518,7 +518,6 @@ do {									\
 /* CFS-related fields in a runqueue */
 struct cfs_rq {
 	struct load_weight load;
-	unsigned long runnable_weight;
 	unsigned int nr_running, h_nr_running, idle_h_nr_running;
 
 	s64			avg_vruntime;
@@ -709,11 +708,6 @@ struct dl_rq {
 static inline long se_weight(struct sched_entity *se)
 {
 	return scale_load_down(se->load.weight);
-}
-
-static inline long se_runnable(struct sched_entity *se)
-{
-	return scale_load_down(se->runnable_weight);
 }
 
 struct max_cpu_capacity {
