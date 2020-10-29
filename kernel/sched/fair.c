@@ -7958,6 +7958,12 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 	return cpu;
 }
 
+static inline bool idle_cpu_candidate(int cpu)
+{
+	return cpu_active(cpu) && !cpu_isolated(cpu) &&
+	       (available_idle_cpu(cpu) || sched_idle_cpu(cpu));
+}
+
 /* Prefer a fitting idle CPU, or the idle CPU with the most capacity. */
 static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 				int target)
@@ -7966,14 +7972,12 @@ static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 	unsigned long util, best_cap = 0;
 	int cpu, best_cpu = -1;
 
-	sync_entity_load_avg(&p->se);
 	util = boosted_task_util(p);
 	cpumask_and(cpus, sched_domain_span(sd), tsk_cpus_allowed(p));
 	for_each_cpu_wrap(cpu, cpus, target) {
 		unsigned long cpu_cap;
 
-		if (!cpu_active(cpu) || cpu_isolated(cpu) ||
-		    (!available_idle_cpu(cpu) && !sched_idle_cpu(cpu)))
+		if (!idle_cpu_candidate(cpu))
 			continue;
 
 		cpu_cap = capacity_of(cpu);
@@ -7996,7 +8000,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 {
 	struct sched_domain *sd;
 	struct sched_group *sg;
-	int i = task_cpu(p);
+	int i;
 	int best_idle_cpu = -1;
 	int best_idle_cstate = INT_MAX;
 	unsigned long best_idle_capacity = ULONG_MAX;
@@ -8006,26 +8010,30 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 
 	/* A symmetric cpuset may have no asymmetric domain of its own. */
 	sd = rcu_dereference(per_cpu(sd_asym_cpucapacity, target));
-	if (sd) {
-		i = select_idle_capacity(p, sd, target);
-		return i >= 0 ? i : target;
-	}
+	if (sd)
+		sync_entity_load_avg(&p->se);
 
-	if (!sysctl_sched_cstate_aware) {
-		if (available_idle_cpu(target) || sched_idle_cpu(target)) {
+	if (sd || !sysctl_sched_cstate_aware) {
+		if (idle_cpu_candidate(target) &&
+		    cpumask_test_cpu(target, tsk_cpus_allowed(p)) &&
+		    (!sd || fits_capacity(boosted_task_util(p), capacity_of(target)))) {
 			schedstat_inc(p->se.statistics.nr_wakeups_sis_idle);
 			schedstat_inc(this_rq()->eas_stats.sis_idle);
 			return target;
 		}
 
-		/*
-		 * If the prevous cpu is cache affine and idle, don't be stupid.
-		 */
-		if (i != target && cpus_share_cache(i, target) &&
-		    (available_idle_cpu(i) || sched_idle_cpu(i))) {
+		/* Try the cache-affine previous CPU before scanning the domain. */
+		if (prev != target && cpus_share_cache(prev, target) &&
+		    idle_cpu_candidate(prev) && cpumask_test_cpu(prev, tsk_cpus_allowed(p)) &&
+		    (!sd || fits_capacity(boosted_task_util(p), capacity_of(prev)))) {
 			schedstat_inc(p->se.statistics.nr_wakeups_sis_cache_affine);
 			schedstat_inc(this_rq()->eas_stats.sis_cache_affine);
-			return i;
+			return prev;
+		}
+
+		if (sd) {
+			i = select_idle_capacity(p, sd, target);
+			return i >= 0 ? i : target;
 		}
 
 		sd = rcu_dereference(per_cpu(sd_llc, target));
