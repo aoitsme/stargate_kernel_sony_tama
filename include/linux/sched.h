@@ -1136,7 +1136,7 @@ struct sched_capacity_reqs {
 struct util_est {
 	unsigned int			enqueued;
 	unsigned int			ewma;
-#define UTIL_EST_WEIGHT_SHIFT		2
+#define UTIL_EST_WEIGHT_SHIFT		5
 };
 
 /*
