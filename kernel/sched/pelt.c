@@ -30,6 +30,15 @@
 
 #include <trace/events/sched.h>
 
+static inline bool pelt_energy_aware(void)
+{
+#ifdef CONFIG_SMP
+	return sched_is_energy_aware();
+#else
+	return false;
+#endif
+}
+
 /*
  * Approximate:
  *   val * y^n,    where y^32 ~= 0.5 (~1 scheduling period)
@@ -108,10 +117,12 @@ static u32 __accumulate_pelt_segments(u64 periods, u32 d1, u32 d3)
  */
 static __always_inline u32
 accumulate_sum(u64 delta, struct sched_avg *sa,
-	       unsigned long load, unsigned long runnable, int running)
+	       unsigned long load, unsigned long runnable, int running,
+	       bool fastup)
 {
 	u32 contrib = (u32)delta; /* p == 0 -> delta < 1024 */
 	u64 periods;
+	u64 divider;
 
 	delta += sa->period_contrib;
 	periods = delta / 1024; /* A period is 1024us (~1ms) */
@@ -120,38 +131,52 @@ accumulate_sum(u64 delta, struct sched_avg *sa,
 	 * Step 1: decay old *_sum if we crossed period boundaries.
 	 */
 	if (periods) {
-		sa->load_sum = decay_load(sa->load_sum, periods);
-		sa->runnable_sum =
-			decay_load(sa->runnable_sum, periods);
-		sa->util_sum = decay_load((u64)(sa->util_sum), periods);
+		if (running && fastup)
+			delta %= 1024;
+		else {
+			sa->load_sum = decay_load(sa->load_sum, periods);
+			sa->runnable_sum =
+				decay_load(sa->runnable_sum, periods);
+			sa->util_sum = decay_load((u64)(sa->util_sum), periods);
 
-		/*
-		 * Step 2
-		 */
-		delta %= 1024;
-		if (load) {
 			/*
-			 * This relies on the:
-			 *
-			 * if (!load)
-			 *	runnable = running = 0;
-			 *
-			 * clause from ___update_load_sum(); this results in
-			 * the below usage of @contrib to dissapear entirely,
-			 * so no point in calculating it.
+			 * Step 2
 			 */
-			contrib = __accumulate_pelt_segments(periods,
-					1024 - sa->period_contrib, delta);
+			delta %= 1024;
+			if (load) {
+				/*
+				 * This relies on the:
+				 *
+				 * if (!load)
+				 *	runnable = running = 0;
+				 *
+				 * clause from ___update_load_sum(); this results in
+				 * the below usage of @contrib to disappear entirely,
+				 * so no point in calculating it.
+				 */
+				contrib = __accumulate_pelt_segments(periods,
+						1024 - sa->period_contrib, delta);
+			}
 		}
 	}
 	sa->period_contrib = delta;
+	divider = LOAD_AVG_MAX - 1024 + sa->period_contrib;
 
-	if (load)
+	if (load) {
 		sa->load_sum += load * contrib;
-	if (runnable)
+		sa->load_sum = min_t(u64, sa->load_sum, divider * load);
+	}
+
+	if (runnable) {
 		sa->runnable_sum += runnable * contrib << SCHED_CAPACITY_SHIFT;
-	if (running)
+		sa->runnable_sum = min_t(u64, sa->runnable_sum,
+				  ((u64)divider * runnable) << SCHED_CAPACITY_SHIFT);
+	}
+
+	if (running) {
 		sa->util_sum += contrib << SCHED_CAPACITY_SHIFT;
+		sa->util_sum = min_t(u64, sa->util_sum, divider << SCHED_CAPACITY_SHIFT);
+	}
 
 	return periods;
 }
@@ -186,7 +211,8 @@ accumulate_sum(u64 delta, struct sched_avg *sa,
  */
 static __always_inline int
 ___update_load_sum(u64 now, struct sched_avg *sa,
-		  unsigned long load, unsigned long runnable, int running)
+		  unsigned long load, unsigned long runnable, int running,
+		  bool fastup)
 {
 	u64 delta;
 
@@ -231,7 +257,7 @@ ___update_load_sum(u64 now, struct sched_avg *sa,
 	 * Step 1: accumulate *_sum since last_update_time. If we haven't
 	 * crossed period boundaries, finish.
 	 */
-	if (!accumulate_sum(delta, sa, load, runnable, running))
+	if (!accumulate_sum(delta, sa, load, runnable, running, fastup))
 		return 0;
 
 	return 1;
@@ -302,7 +328,7 @@ ___update_load_avg(struct sched_avg *sa, unsigned long load)
 
 int __update_load_avg_blocked_se(u64 now, struct sched_entity *se)
 {
-	if (___update_load_sum(now, &se->avg, 0, 0, 0)) {
+	if (___update_load_sum(now, &se->avg, 0, 0, 0, false)) {
 		___update_load_avg(&se->avg, se_weight(se));
 		return 1;
 	}
@@ -313,7 +339,7 @@ int __update_load_avg_blocked_se(u64 now, struct sched_entity *se)
 int __update_load_avg_se(u64 now, struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
 	if (___update_load_sum(now, &se->avg, !!se->on_rq, se_runnable(se),
-				cfs_rq->curr == se)) {
+				cfs_rq->curr == se, pelt_energy_aware())) {
 
 		___update_load_avg(&se->avg, se_weight(se));
 		cfs_se_util_change(&se->avg);
@@ -328,7 +354,7 @@ int __update_load_avg_cfs_rq(u64 now, struct cfs_rq *cfs_rq)
 	if (___update_load_sum(now, &cfs_rq->avg,
 				scale_load_down(cfs_rq->load.weight),
 				cfs_rq->h_nr_runnable,
-				cfs_rq->curr != NULL)) {
+				cfs_rq->curr != NULL, pelt_energy_aware())) {
 
 		___update_load_avg(&cfs_rq->avg, 1);
 		return 1;
@@ -353,7 +379,7 @@ int update_rt_rq_load_avg(u64 now, struct rq *rq, int running)
 	if (___update_load_sum(now, &rq->avg_rt,
 				running,
 				running,
-				running)) {
+				running, false)) {
 
 		___update_load_avg(&rq->avg_rt, 1);
 		return 1;
@@ -378,7 +404,7 @@ int update_dl_rq_load_avg(u64 now, struct rq *rq, int running)
 	if (___update_load_sum(now, &rq->avg_dl,
 				running,
 				running,
-				running)) {
+				running, false)) {
 
 		___update_load_avg(&rq->avg_dl, 1);
 		return 1;
@@ -408,7 +434,7 @@ int update_thermal_load_avg(u64 now, struct rq *rq, u64 capacity)
 	if (___update_load_sum(now, &rq->avg_thermal,
 			       capacity,
 			       capacity,
-			       capacity)) {
+			       capacity, false)) {
 		___update_load_avg(&rq->avg_thermal, 1);
 		trace_pelt_thermal_tp(rq);
 		return 1;
@@ -456,11 +482,11 @@ int update_irq_load_avg(struct rq *rq, u64 running)
 	ret = ___update_load_sum(rq->clock - running, &rq->avg_irq,
 				0,
 				0,
-				0);
+				0, false);
 	ret += ___update_load_sum(rq->clock, &rq->avg_irq,
 				1,
 				1,
-				1);
+				1, false);
 
 	if (ret)
 		___update_load_avg(&rq->avg_irq, 1);

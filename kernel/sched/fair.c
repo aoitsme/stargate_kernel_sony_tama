@@ -4166,11 +4166,10 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 		update_tg_load_avg(cfs_rq, 0);
 
 	} else if (decayed) {
-		cfs_rq_util_change(cfs_rq);
-
 		if (flags & UPDATE_TG)
 			update_tg_load_avg(cfs_rq, 0);
 	}
+	cfs_rq_util_change(cfs_rq);
 
 	if (entity_is_task(se)) {
 #ifdef CONFIG_SCHED_WALT
@@ -4178,7 +4177,6 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 #endif
 		trace_sched_load_avg_task(task_of(se), &se->avg, ptr);
 	}
-
 }
 
 /*
