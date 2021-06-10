@@ -1055,6 +1055,30 @@ static inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
 		uclamp_rq_set(rq, clamp_id, uc_se->value);
 }
 
+static void uclamp_rq_bucket_update(struct rq *rq, enum uclamp_id id,
+				    struct uclamp_se *removed)
+{
+	struct uclamp_bucket *bucket = &rq->uclamp[id].bucket[removed->bucket_id];
+	unsigned int value = 0;
+	struct task_struct *t;
+
+	/* Delayed sleepers can still be on cfs_tasks but are no longer active. */
+	list_for_each_entry(t, &rq->cfs_tasks, se.group_node) {
+		struct uclamp_se *uc = &t->uclamp[id];
+
+		if (!uc->active || uc->bucket_id != removed->bucket_id)
+			continue;
+		if (uc->value == removed->value)
+			return;
+		value = max_t(unsigned int, value, uc->value);
+	}
+	if (rq->rt.rt_nr_running || IS_ENABLED(CONFIG_RT_GROUP_SCHED))
+		value = uclamp_rt_bucket_max(rq, id, removed, value);
+	if (uclamp_rq_get(rq, id) == bucket->value)
+		uclamp_rq_set(rq, id, value);
+	bucket->value = value;
+}
+
 /*
  * When a task is dequeued from a rq, the clamp bucket refcounted by the task
  * is released. If this is the last task reference counting the rq's max
@@ -1109,14 +1133,12 @@ static inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
 
 	uc_se->active = false;
 
-	/*
-	 * Keep "local max aggregation" simple and accept to (possibly)
-	 * overboost some RUNNABLE tasks in the same bucket.
-	 * The rq clamp bucket value is reset to its base value whenever
-	 * there are no more RUNNABLE tasks refcounting it.
-	 */
-	if (likely(bucket->tasks))
+	/* The departing task may have been the only one at the bucket maximum. */
+	if (likely(bucket->tasks)) {
+		if (uc_se->value && uc_se->value == bucket->value)
+			uclamp_rq_bucket_update(rq, clamp_id, uc_se);
 		return;
+	}
 
 	rq_clamp = uclamp_rq_get(rq, clamp_id);
 	/*
