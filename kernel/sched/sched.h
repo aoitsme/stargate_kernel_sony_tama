@@ -862,6 +862,8 @@ struct uclamp_rq {
 };
 
 DECLARE_STATIC_KEY_FALSE(sched_uclamp_used);
+unsigned int uclamp_rt_bucket_max(struct rq *rq, enum uclamp_id id,
+				  struct uclamp_se *removed, unsigned int value);
 #endif /* CONFIG_UCLAMP_TASK */
 
 /*
