@@ -632,6 +632,42 @@ static inline struct rt_bandwidth *sched_rt_bandwidth(struct rt_rq *rt_rq)
 
 #endif /* CONFIG_RT_GROUP_SCHED */
 
+#ifdef CONFIG_UCLAMP_TASK
+/* Include tasks in child RT runqueues when recomputing a shared bucket. */
+unsigned int uclamp_rt_bucket_max(struct rq *rq, enum uclamp_id id,
+				  struct uclamp_se *removed, unsigned int value)
+{
+	rt_rq_iter_t iter;
+	struct rt_rq *rt_rq;
+
+	lockdep_assert_held(&rq->lock);
+	rcu_read_lock();
+	for_each_rt_rq(rt_rq, iter, rq) {
+		struct rt_prio_array *array = &rt_rq->active;
+		struct sched_rt_entity *rt_se;
+		int idx;
+
+		for_each_set_bit(idx, array->bitmap, MAX_RT_PRIO) {
+			list_for_each_entry(rt_se, &array->queue[idx], run_list) {
+				struct uclamp_se *uc;
+
+				if (!rt_entity_is_task(rt_se))
+					continue;
+				uc = &rt_task_of(rt_se)->uclamp[id];
+				if (!uc->active || uc->bucket_id != removed->bucket_id)
+					continue;
+				value = max_t(unsigned int, value, uc->value);
+				if (value == removed->value)
+					goto out;
+			}
+		}
+	}
+out:
+	rcu_read_unlock();
+	return value;
+}
+#endif
+
 bool sched_rt_bandwidth_account(struct rt_rq *rt_rq)
 {
 	struct rt_bandwidth *rt_b = sched_rt_bandwidth(rt_rq);
