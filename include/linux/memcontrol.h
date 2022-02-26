@@ -70,6 +70,14 @@ enum mem_cgroup_events_index {
 	MEM_CGROUP_EVENTS_PGPGOUT,	/* # of pages paged out */
 	MEM_CGROUP_EVENTS_PGFAULT,	/* # of page-faults */
 	MEM_CGROUP_EVENTS_PGMAJFAULT,	/* # of major page-faults */
+	MEM_CGROUP_EVENTS_PGSCAN_KSWAPD,
+	MEM_CGROUP_EVENTS_PGSCAN_DIRECT,
+	MEM_CGROUP_EVENTS_PGSTEAL_KSWAPD,
+	MEM_CGROUP_EVENTS_PGSTEAL_DIRECT,
+	MEM_CGROUP_EVENTS_PGREFILL,
+	MEM_CGROUP_EVENTS_REFAULT,
+	MEM_CGROUP_EVENTS_ACTIVATE,
+	MEM_CGROUP_EVENTS_RESTORE,
 	MEM_CGROUP_EVENTS_NSTATS,
 	/* default hierarchy events */
 	MEMCG_LOW = MEM_CGROUP_EVENTS_NSTATS,
@@ -353,6 +361,24 @@ struct lruvec *mem_cgroup_page_lruvec(struct page *, struct pglist_data *);
 
 bool task_in_mem_cgroup(struct task_struct *task, struct mem_cgroup *memcg);
 struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p);
+struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm);
+
+static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
+{
+	if (mem_cgroup_disabled())
+		return NULL;
+	return container_of(lruvec, struct mem_cgroup_per_node, lruvec)->memcg;
+}
+
+static inline void mem_cgroup_put(struct mem_cgroup *memcg)
+{
+	if (memcg)
+		css_put(&memcg->css);
+}
+
+void __count_memcg_events(struct mem_cgroup *memcg, enum vm_event_item idx,
+			 unsigned long count);
+void __mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx, int val);
 
 static inline
 struct mem_cgroup *mem_cgroup_from_css(struct cgroup_subsys_state *css){
@@ -605,6 +631,31 @@ struct mem_cgroup;
 static inline bool mem_cgroup_disabled(void)
 {
 	return true;
+}
+
+static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
+{
+	return NULL;
+}
+
+static inline struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm)
+{
+	return NULL;
+}
+
+static inline void mem_cgroup_put(struct mem_cgroup *memcg)
+{
+}
+
+static inline void __count_memcg_events(struct mem_cgroup *memcg,
+				       enum vm_event_item idx, unsigned long count)
+{
+}
+
+static inline void __mod_lruvec_state(struct lruvec *lruvec,
+				     enum node_stat_item idx, int val)
+{
+	__mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
 }
 
 static inline void mem_cgroup_events(struct mem_cgroup *memcg,

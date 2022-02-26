@@ -113,6 +113,14 @@ static const char * const mem_cgroup_events_names[] = {
 	"pgpgout",
 	"pgfault",
 	"pgmajfault",
+	"pgscan_kswapd",
+	"pgscan_direct",
+	"pgsteal_kswapd",
+	"pgsteal_direct",
+	"pgrefill",
+	"workingset_refault",
+	"workingset_activate",
+	"workingset_restore",
 };
 
 static const char * const mem_cgroup_lru_names[] = {
@@ -723,9 +731,69 @@ struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p)
 }
 EXPORT_SYMBOL(mem_cgroup_from_task);
 
-static struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm)
+void __count_memcg_events(struct mem_cgroup *memcg, enum vm_event_item idx,
+			 unsigned long count)
+{
+	enum mem_cgroup_events_index event;
+
+	if (!memcg)
+		return;
+
+	switch (idx) {
+	case PGSCAN_KSWAPD:
+		event = MEM_CGROUP_EVENTS_PGSCAN_KSWAPD;
+		break;
+	case PGSCAN_DIRECT:
+		event = MEM_CGROUP_EVENTS_PGSCAN_DIRECT;
+		break;
+	case PGSTEAL_KSWAPD:
+		event = MEM_CGROUP_EVENTS_PGSTEAL_KSWAPD;
+		break;
+	case PGSTEAL_DIRECT:
+		event = MEM_CGROUP_EVENTS_PGSTEAL_DIRECT;
+		break;
+	case PGREFILL:
+		event = MEM_CGROUP_EVENTS_PGREFILL;
+		break;
+	default:
+		WARN_ON_ONCE(1);
+		return;
+	}
+	__this_cpu_add(memcg->stat->events[event], count);
+}
+
+/* The workingset counters count pages, not bytes like the charge stats. */
+void __mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx, int val)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	enum mem_cgroup_events_index event;
+
+	__mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
+	if (!memcg)
+		return;
+
+	switch (idx) {
+	case WORKINGSET_REFAULT:
+		event = MEM_CGROUP_EVENTS_REFAULT;
+		break;
+	case WORKINGSET_ACTIVATE:
+		event = MEM_CGROUP_EVENTS_ACTIVATE;
+		break;
+	case WORKINGSET_RESTORE:
+		event = MEM_CGROUP_EVENTS_RESTORE;
+		break;
+	default:
+		return;
+	}
+	__this_cpu_add(memcg->stat->events[event], val);
+}
+
+struct mem_cgroup *get_mem_cgroup_from_mm(struct mm_struct *mm)
 {
 	struct mem_cgroup *memcg = NULL;
+
+	if (mem_cgroup_disabled())
+		return NULL;
 
 	rcu_read_lock();
 	do {
@@ -5316,6 +5384,8 @@ static int memory_stat_show(struct seq_file *m, void *v)
 		   events[MEM_CGROUP_EVENTS_PGFAULT]);
 	seq_printf(m, "pgmajfault %lu\n",
 		   events[MEM_CGROUP_EVENTS_PGMAJFAULT]);
+	for (i = MEM_CGROUP_EVENTS_PGSCAN_KSWAPD; i < MEM_CGROUP_EVENTS_NSTATS; i++)
+		seq_printf(m, "%s %lu\n", mem_cgroup_events_names[i], events[i]);
 
 	return 0;
 }
