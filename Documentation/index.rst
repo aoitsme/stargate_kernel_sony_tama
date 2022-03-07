@@ -15,6 +15,7 @@ Contents:
    development-process/index
    dev-tools/tools
    admin-guide/mm/multigen_lru
+   vm/multigen_lru
    driver-api/index
    media/index
    gpu/index
