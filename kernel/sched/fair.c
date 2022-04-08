@@ -4762,6 +4762,7 @@ static int tg_unthrottle_up(struct task_group *tg, void *data)
 					     cfs_rq->throttled_clock_task;
 		cfs_rq->throttled_clock_pelt_time += rq_clock_pelt(rq) -
 					     cfs_rq->throttled_clock_pelt;
+		update_idle_cfs_rq_clock_pelt(cfs_rq);
 	}
 
 	return 0;
@@ -4778,6 +4779,7 @@ static int tg_throttle_down(struct task_group *tg, void *data)
 		cfs_rq->throttled_clock_pelt = rq_clock_pelt(rq);
 	}
 	cfs_rq->throttle_count++;
+	update_idle_cfs_rq_clock_pelt(cfs_rq);
 
 	return 0;
 }
@@ -5214,6 +5216,7 @@ static void sync_throttle(struct task_group *tg, int cpu)
 	cfs_rq->throttle_count = pcfs_rq->throttle_count;
 	cfs_rq->throttled_clock_task = rq_clock_task(cpu_rq(cpu));
 	cfs_rq->throttled_clock_pelt = rq_clock_pelt(cpu_rq(cpu));
+	update_idle_cfs_rq_clock_pelt(cfs_rq);
 }
 
 /* conditionally throttle active cfs_rq's from put_prev_entity() */
