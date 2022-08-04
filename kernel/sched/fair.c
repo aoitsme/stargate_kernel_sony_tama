@@ -7381,6 +7381,41 @@ static int wake_affine(struct sched_domain *sd, struct task_struct *p,
 
 static inline unsigned long boosted_task_util(struct task_struct *p);
 
+/* Thermal pressure limits the OPP available to satisfy UCLAMP_MIN. */
+static inline unsigned long capacity_orig_thermal(int cpu)
+{
+	unsigned long capacity = capacity_orig_of(cpu);
+
+	return capacity - min_t(unsigned long, capacity, thermal_load_avg(cpu_rq(cpu)));
+}
+
+static inline int util_fits_cpu(unsigned long util, unsigned long uclamp_min,
+				unsigned long uclamp_max, int cpu)
+{
+	unsigned long capacity_orig;
+	bool fits = fits_capacity(util, capacity_of(cpu));
+
+	if (!uclamp_is_used())
+		return fits;
+
+	/*
+	 * Apply headroom and IRQ/RT pressure only to the actual utilization.
+	 * A cap at or below this CPU's peak permits placement here even when
+	 * the uncapped demand would normally trigger upmigration. The default
+	 * maximum must still allow a fully loaded big CPU to be overutilized.
+	 */
+	capacity_orig = capacity_orig_of(cpu);
+	if (uclamp_max < SCHED_CAPACITY_SCALE && uclamp_max <= capacity_orig)
+		fits = true;
+
+	/* Only a boost above the actual demand adds a performance constraint. */
+	uclamp_min = min(uclamp_min, uclamp_max);
+	if (util < uclamp_min && capacity_orig != SCHED_CAPACITY_SCALE)
+		fits = fits && uclamp_min <= capacity_orig_thermal(cpu);
+
+	return fits;
+}
+
 static inline bool __task_fits(struct task_struct *p, int cpu, int util)
 {
 	unsigned int margin;
