@@ -548,7 +548,7 @@ struct mm_struct {
 		 * whether it has been used since the last time per-node
 		 * page table walkers cleared the corresponding bits.
 		 */
-		nodemask_t nodes;
+		unsigned long bitmap;
 	} lru_gen;
 #endif /* CONFIG_LRU_GEN */
 };
@@ -588,16 +588,13 @@ static inline void lru_gen_init_mm(struct mm_struct *mm)
 #ifdef CONFIG_MEMCG
 	mm->lru_gen.memcg = NULL;
 #endif
-	nodes_clear(mm->lru_gen.nodes);
+	mm->lru_gen.bitmap = 0;
 }
 
 static inline void lru_gen_use_mm(struct mm_struct *mm)
 {
-	/* unlikely but not a bug when racing with lru_gen_migrate_mm() */
-	VM_WARN_ON(list_empty(&mm->lru_gen.list));
-
-	if (!nodes_full(mm->lru_gen.nodes))
-		nodes_setall(mm->lru_gen.nodes);
+	/* The mm may be moving between memcg lists during a context switch. */
+	WRITE_ONCE(mm->lru_gen.bitmap, -1);
 }
 
 #else /* !CONFIG_LRU_GEN */
