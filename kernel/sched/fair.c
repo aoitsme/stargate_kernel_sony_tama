@@ -7389,6 +7389,7 @@ static inline unsigned long capacity_orig_thermal(int cpu)
 	return capacity - min_t(unsigned long, capacity, thermal_load_avg(cpu_rq(cpu)));
 }
 
+/* 1: full fit, 0: overutilized, -1: only the minimum performance hint fails. */
 static inline int uclamp_fits_cpu(unsigned long util, unsigned long uclamp_min,
 				  unsigned long uclamp_max, int cpu, bool fits)
 {
@@ -7409,8 +7410,8 @@ static inline int uclamp_fits_cpu(unsigned long util, unsigned long uclamp_min,
 
 	/* Only a boost above the actual demand adds a performance constraint. */
 	uclamp_min = min(uclamp_min, uclamp_max);
-	if (util < uclamp_min && capacity_orig != SCHED_CAPACITY_SCALE)
-		fits = fits && uclamp_min <= capacity_orig_thermal(cpu);
+	if (fits && util < uclamp_min && uclamp_min > capacity_orig_thermal(cpu))
+		return -1;
 
 	return fits;
 }
@@ -8011,6 +8012,7 @@ static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 {
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_idle_mask);
 	unsigned long best_cap = 0;
+	int fits, best_fits = 0;
 	int cpu, best_cpu = -1;
 
 	cpumask_and(cpus, sched_domain_span(sd), tsk_cpus_allowed(p));
@@ -8020,11 +8022,14 @@ static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 		if (!idle_cpu_candidate(cpu))
 			continue;
 
-		if (util_fits_cpu(util, util_min, util_max, cpu))
+		fits = util_fits_cpu(util, util_min, util_max, cpu);
+		if (fits > 0)
 			return cpu;
 
-		cpu_cap = capacity_of(cpu);
-		if (cpu_cap > best_cap) {
+		/* Prefer missing just the boost over insufficient throughput. */
+		cpu_cap = fits < 0 ? capacity_orig_thermal(cpu) : capacity_of(cpu);
+		if (fits < best_fits || (fits == best_fits && cpu_cap > best_cap)) {
+			best_fits = fits;
 			best_cap = cpu_cap;
 			best_cpu = cpu;
 		}
@@ -11191,6 +11196,15 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
 	 */
 	update_sd_lb_stats(env, &sds);
 
+	local = &sds.local_stat;
+	busiest = &sds.busiest_stat;
+	if (!sds.busiest || !busiest->sum_nr_running)
+		goto out_balanced;
+
+	/* A performance hint can make a task misfit without saturating EAS. */
+	if (busiest->group_type == group_misfit_task)
+		goto force_balance;
+
 	if (energy_aware() && !env->dst_rq->rd->overutilized) {
 		int cpu_local, cpu_busiest;
 		unsigned long energy_local, energy_busiest;
@@ -11198,7 +11212,7 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
 		if (env->idle != CPU_NEWLY_IDLE)
 			goto out_balanced;
 
-		if (!sds.local || !sds.busiest)
+		if (!sds.local)
 			goto out_balanced;
 
 		cpu_local = group_first_cpu(sds.local);
@@ -11215,16 +11229,9 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
 		}
 	}
 
-	local = &sds.local_stat;
-	busiest = &sds.busiest_stat;
-
 	/* ASYM feature bypasses nice load balance check */
 	if (check_asym_packing(env, &sds))
 		return sds.busiest;
-
-	/* There is no busy sibling group to pull tasks from */
-	if (!sds.busiest || busiest->sum_nr_running == 0)
-		goto out_balanced;
 
 	if (env->flags & LBF_BIG_TASK_ACTIVE_BALANCE)
 		goto force_balance;
@@ -11247,11 +11254,6 @@ static struct sched_group *find_busiest_group(struct lb_env *env)
 	if (env->idle != CPU_NOT_IDLE && group_has_capacity(env, local) &&
 	    busiest->group_no_capacity)
 		goto force_balance;
-
-	/* Misfitting tasks should be dealt with regardless of the avg load */
-	if (busiest->group_type == group_misfit_task) {
-		goto force_balance;
-	}
 
 	/*
 	 * If the local group is busier than the selected busiest group
