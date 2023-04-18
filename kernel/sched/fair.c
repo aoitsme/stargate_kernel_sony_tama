@@ -7479,7 +7479,10 @@ bool __cpu_overutilized(int cpu, int delta)
 
 bool cpu_overutilized(int cpu)
 {
-	return __cpu_overutilized(cpu, 0);
+	struct rq *rq = cpu_rq(cpu);
+
+	return !util_fits_cpu(cpu_util(cpu), uclamp_rq_get(rq, UCLAMP_MIN),
+			      uclamp_rq_get(rq, UCLAMP_MAX), cpu);
 }
 
 #ifdef CONFIG_SCHED_TUNE
