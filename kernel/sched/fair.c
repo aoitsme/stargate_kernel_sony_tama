@@ -7402,11 +7402,10 @@ static inline unsigned long capacity_orig_thermal(int cpu)
 	return capacity - min_t(unsigned long, capacity, thermal_load_avg(cpu_rq(cpu)));
 }
 
-static inline int util_fits_cpu(unsigned long util, unsigned long uclamp_min,
-				unsigned long uclamp_max, int cpu)
+static inline int uclamp_fits_cpu(unsigned long util, unsigned long uclamp_min,
+				  unsigned long uclamp_max, int cpu, bool fits)
 {
 	unsigned long capacity_orig;
-	bool fits = fits_capacity(util, capacity_of(cpu));
 
 	if (!uclamp_is_used())
 		return fits;
@@ -7429,32 +7428,48 @@ static inline int util_fits_cpu(unsigned long util, unsigned long uclamp_min,
 	return fits;
 }
 
-static inline bool __task_fits(struct task_struct *p, int cpu, int util)
+static inline int util_fits_cpu(unsigned long util, unsigned long uclamp_min,
+				unsigned long uclamp_max, int cpu)
 {
-	unsigned int margin;
-
-	util += boosted_task_util(p);
-
-	if (capacity_orig_of(task_cpu(p)) > capacity_orig_of(cpu))
-		margin = sysctl_sched_capacity_margin_down;
-	else
-		margin = sysctl_sched_capacity_margin;
-
-	return (capacity_orig_of(cpu) * 1024) > (util * margin);
+	return uclamp_fits_cpu(util, uclamp_min, uclamp_max, cpu,
+			       fits_capacity(util, capacity_of(cpu)));
 }
 
+static inline bool task_fits_cpu(struct task_struct *p, int cpu)
+{
+	return util_fits_cpu(task_util_est(p), uclamp_eff_value(p, UCLAMP_MIN),
+			     uclamp_eff_value(p, UCLAMP_MAX), cpu) > 0;
+}
+
+/* Keep the vendor migration thresholds for the EAS starting cluster. */
 static inline bool task_fits_max(struct task_struct *p, int cpu)
 {
 	unsigned long capacity = capacity_orig_of(cpu);
-	unsigned long max_capacity = cpu_rq(cpu)->rd->max_cpu_capacity.val;
+	unsigned long util;
+	unsigned int margin;
 
-	if (capacity == max_capacity)
+	if (capacity == cpu_rq(cpu)->rd->max_cpu_capacity.val)
 		return true;
 
 	if (task_boost_policy(p) == SCHED_BOOST_ON_BIG)
 		return false;
 
-	return __task_fits(p, cpu, 0);
+	util = IS_ENABLED(CONFIG_SCHED_TUNE) ? boosted_task_util(p) : task_util_est(p);
+	if (capacity_orig_of(task_cpu(p)) > capacity)
+		margin = READ_ONCE(sysctl_sched_capacity_margin_down);
+	else
+		margin = READ_ONCE(sysctl_sched_capacity_margin);
+
+	return uclamp_fits_cpu(util, uclamp_eff_value(p, UCLAMP_MIN),
+			       uclamp_eff_value(p, UCLAMP_MAX), cpu,
+			       util * margin < capacity_of(cpu) * 1024) > 0;
+}
+
+static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
+{
+	rq->misfit_task = p->nr_cpus_allowed > 1 &&
+		capacity_orig_of(rq->cpu) < rq->rd->max_cpu_capacity.val &&
+		!task_fits_cpu(p, rq->cpu);
 }
 
 bool __cpu_overutilized(int cpu, int delta)
@@ -8313,10 +8328,6 @@ retry:
 			if (walt_cpu_high_irqload(i) || is_reserved(i))
 				continue;
 
-			/* Skip CPUs which do not fit task requirements */
-			if (capacity_of(i) < boosted_task_util(p))
-				continue;
-
 			/*
 			 * p's blocked utilization is still accounted for on prev_cpu
 			 * so prev_cpu will receive a negative bias due to the double
@@ -8663,7 +8674,7 @@ bias_to_waker_cpu(struct task_struct *p, int cpu, struct cpumask *rtg_target)
 	return cpumask_test_cpu(cpu, tsk_cpus_allowed(p)) &&
 	       cpu_active(cpu) && !cpu_isolated(cpu) &&
 	       capacity_orig_of(cpu) >= capacity_orig_of(rtg_target_cpu) &&
-	       task_fits_max(p, cpu);
+	       task_fits_cpu(p, cpu);
 }
 
 #define SCHED_SELECT_PREV_CPU_NSEC	2000000
@@ -9106,7 +9117,7 @@ static void task_dead_fair(struct task_struct *p)
 	remove_entity_load_avg(se);
 }
 #else
-#define task_fits_max(p, cpu) true
+static inline void update_misfit_status(struct task_struct *p, struct rq *rq) { }
 #endif /* CONFIG_SMP */
 
 static void set_next_buddy(struct sched_entity *se)
@@ -9378,7 +9389,7 @@ selected:
 #endif
 	if (hrtick_enabled(rq))
 		hrtick_start_fair(rq, p);
-	rq->misfit_task = !task_fits_max(p, rq->cpu);
+	update_misfit_status(p, rq);
 	return p;
 
 idle:
@@ -12608,7 +12619,7 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
 		trace_sched_overutilized(true);
 	}
 
-	rq->misfit_task = !task_fits_max(curr, rq->cpu);
+	update_misfit_status(curr, rq);
 #endif
 	walt_update_misfit_task(rq, curr);
 }
