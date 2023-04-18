@@ -8009,10 +8009,12 @@ static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 				int target)
 {
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_idle_mask);
-	unsigned long util, best_cap = 0;
+	unsigned long util = task_util_est(p);
+	unsigned long util_min = uclamp_eff_value(p, UCLAMP_MIN);
+	unsigned long util_max = uclamp_eff_value(p, UCLAMP_MAX);
+	unsigned long best_cap = 0;
 	int cpu, best_cpu = -1;
 
-	util = boosted_task_util(p);
 	cpumask_and(cpus, sched_domain_span(sd), tsk_cpus_allowed(p));
 	for_each_cpu_wrap(cpu, cpus, target) {
 		unsigned long cpu_cap;
@@ -8020,10 +8022,10 @@ static int select_idle_capacity(struct task_struct *p, struct sched_domain *sd,
 		if (!idle_cpu_candidate(cpu))
 			continue;
 
-		cpu_cap = capacity_of(cpu);
-		if (fits_capacity(util, cpu_cap))
+		if (util_fits_cpu(util, util_min, util_max, cpu))
 			return cpu;
 
+		cpu_cap = capacity_of(cpu);
 		if (cpu_cap > best_cap) {
 			best_cap = cpu_cap;
 			best_cpu = cpu;
