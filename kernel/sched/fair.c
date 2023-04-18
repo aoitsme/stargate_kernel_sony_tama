@@ -7560,7 +7560,7 @@ boosted_cpu_util(int cpu)
 static inline unsigned long
 boosted_task_util(struct task_struct *p)
 {
-#ifdef CONFIG_UCLAMP_TASK_GROUP
+#ifdef CONFIG_UCLAMP_TASK
 	unsigned long util = task_util_est(p);
 	unsigned long util_min = uclamp_eff_value(p, UCLAMP_MIN);
 	unsigned long util_max = uclamp_eff_value(p, UCLAMP_MAX);
@@ -8677,16 +8677,16 @@ bias_to_waker_cpu(struct task_struct *p, int cpu, struct cpumask *rtg_target)
 #define SCHED_FORCE_CPU_SELECTION_NSEC	20000000
 
 static inline bool
-bias_to_prev_cpu(struct task_struct *p, struct cpumask *rtg_target)
+bias_to_prev_cpu(struct task_struct *p, int prev_cpu, struct cpumask *rtg_target)
 {
-	int prev_cpu = task_cpu(p);
 #ifdef CONFIG_SCHED_WALT
 	u64 ms = p->ravg.mark_start;
 #else
 	u64 ms = sched_clock();
 #endif
 
-	if (cpu_isolated(prev_cpu) || !idle_cpu(prev_cpu))
+	if (!cpu_active(prev_cpu) || cpu_isolated(prev_cpu) || !idle_cpu(prev_cpu) ||
+	    !cpumask_test_cpu(prev_cpu, tsk_cpus_allowed(p)))
 		return false;
 
 	if (!ms)
@@ -8703,7 +8703,8 @@ bias_to_prev_cpu(struct task_struct *p, struct cpumask *rtg_target)
 	if (rtg_target && !cpumask_test_cpu(prev_cpu, rtg_target))
 		return false;
 
-	return true;
+	/* A task with zero measured demand can still request a boost. */
+	return task_fits_cpu(p, prev_cpu);
 }
 
 #ifdef CONFIG_SCHED_WALT
@@ -8783,8 +8784,8 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu,
 	fbt_env.placement_boost = task_boost_policy(p);
 	fbt_env.avoid_prev_cpu = false;
 
-
-	if (bias_to_prev_cpu(p, rtg_target)) {
+	sync_entity_load_avg(&p->se);
+	if (bias_to_prev_cpu(p, prev_cpu, rtg_target)) {
 		target_cpu = prev_cpu;
 		fastpath = PREV_CPU_BIAS;
 		goto out;
@@ -8795,8 +8796,6 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu,
 		target_cpu = prev_cpu;
 		goto out;
 	}
-
-	sync_entity_load_avg(&p->se);
 
 	/* Find a cpu with sufficient capacity */
 	next_cpu = find_best_target(p, &backup_cpu, boosted || sync_boost,
