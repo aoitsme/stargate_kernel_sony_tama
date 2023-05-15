@@ -6853,24 +6853,38 @@ static unsigned long cpu_util_wake(int cpu, struct task_struct *p)
 /*
  * Both energy models need busy time and the performance that schedutil
  * would request. Only the target CPU gains the waking task's clamps.
+ * Project runnable pressure for frequency selection, never for busy time.
  */
 static unsigned long eas_cpu_util(int cpu, unsigned long util,
-				  struct task_struct *tsk, unsigned long *perf)
+				  struct task_struct *p, bool target,
+				  unsigned long *perf)
 {
 	unsigned long capacity = arch_scale_cpu_capacity(NULL, cpu);
 	struct rq *rq = cpu_rq(cpu);
 	struct cpu_perf_limits limits;
+	unsigned long busy;
 
 	if (perf)
-		limits = uclamp_rq_limits(rq, tsk);
+		limits = uclamp_rq_limits(rq, target ? p : NULL);
 
-	util = effective_cpu_util(rq, util, capacity, perf ? &limits : NULL);
+	busy = effective_cpu_util(rq, util, capacity, perf ? &limits : NULL);
 	if (perf) {
-		*perf = sugov_effective_cpu_perf(util, limits);
+		unsigned long runnable = READ_ONCE(rq->cfs.avg.runnable_avg);
+		unsigned long demand = busy;
+
+		if (target && cpu != task_cpu(p))
+			runnable += task_runnable(p);
+		else if (!target && cpu == task_cpu(p))
+			runnable -= min(runnable, task_runnable(p));
+
+		if (sched_use_pelt() && runnable > util)
+			demand = effective_cpu_util(rq, runnable, capacity,
+						    NULL);
+		*perf = sugov_effective_cpu_perf(demand, limits);
 		*perf = max(*perf, capacity_min_of(cpu));
 	}
 
-	return util;
+	return busy;
 }
 
 static unsigned long group_cpu_util(struct energy_env *eenv, int cpu_idx,
@@ -6890,7 +6904,7 @@ static unsigned long group_cpu_util(struct energy_env *eenv, int cpu_idx,
 		return util;
 	}
 #endif
-	return eas_cpu_util(cpu, util, target ? eenv->p : NULL, perf);
+	return eas_cpu_util(cpu, util, eenv->p, target, perf);
 }
 
 static unsigned long group_max_util(struct energy_env *eenv, int cpu_idx)
@@ -9002,11 +9016,11 @@ static long compute_energy_simplified(struct task_struct *p, int dst_cpu,
 		 * by compute_energy().
 		 */
 		for_each_cpu_and(cpu, perf_domain_span(pd), cpu_online_mask) {
-			struct task_struct *tsk = cpu == dst_cpu ? p : NULL;
 			unsigned long util, perf;
 
 			util = cpu_util_next(cpu, p, dst_cpu);
-			sum_util += eas_cpu_util(cpu, util, tsk, &perf);
+			sum_util += eas_cpu_util(cpu, util, p, cpu == dst_cpu,
+						 &perf);
 			max_util = max(max_util, perf);
 		}
 

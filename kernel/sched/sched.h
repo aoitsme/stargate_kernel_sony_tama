@@ -3419,6 +3419,25 @@ static inline unsigned long cpu_util_cfs(struct rq *rq)
 	return util;
 }
 
+static inline bool sched_use_pelt(void)
+{
+#ifdef CONFIG_SCHED_WALT
+	return !sysctl_sched_use_walt_cpu_util || walt_disabled;
+#else
+	return true;
+#endif
+}
+
+/* Include time waiting for the CPU in DVFS demand, not in busy time. */
+static inline unsigned long cpu_util_cfs_boost(struct rq *rq)
+{
+	unsigned long util = cpu_util_cfs(rq);
+
+	if (sched_use_pelt())
+		util = max(util, READ_ONCE(rq->cfs.avg.runnable_avg));
+	return util;
+}
+
 /*
  * Return busy time independently of the performance requested by tasks.
  * When supplied, @limits contains the current or predicted rq clamps.
