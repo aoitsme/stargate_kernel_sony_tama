@@ -3067,7 +3067,8 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
 	p->se.vlag			= 0;
-	p->se.slice			= sysctl_sched_base_slice;
+	if (!p->se.custom_slice)
+		p->se.slice = sysctl_sched_base_slice;
 	p->last_sleep_ts		= 0;
 	p->last_cpu_selected_ts		= 0;
 
@@ -3262,6 +3263,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	 * Revert to default priority/policy on fork if requested.
 	 */
 	if (unlikely(p->sched_reset_on_fork)) {
+		p->se.custom_slice = 0;
+		p->se.slice = sysctl_sched_base_slice;
 		if (task_has_dl_policy(p) || task_has_rt_policy(p)) {
 			p->policy = SCHED_NORMAL;
 			p->static_prio = NICE_TO_PRIO(0);
@@ -4956,10 +4959,15 @@ static void __setscheduler_params(struct task_struct *p,
 
 	p->policy = policy;
 
-	if (dl_policy(policy))
+	if (dl_policy(policy)) {
 		__setparam_dl(p, attr);
-	else if (fair_policy(policy))
+	} else if (fair_policy(policy)) {
 		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
+		p->se.custom_slice = !!attr->sched_runtime;
+		p->se.slice = p->se.custom_slice ?
+			clamp_t(u64, attr->sched_runtime, NSEC_PER_MSEC / 10,
+				NSEC_PER_MSEC * 100) : sysctl_sched_base_slice;
+	}
 
 	/*
 	 * __sched_setscheduler() ensures attr->sched_priority == 0 when
@@ -5214,7 +5222,10 @@ recheck:
 	 * but store a possible modification of reset_on_fork.
 	 */
 	if (unlikely(policy == p->policy)) {
-		if (fair_policy(policy) && attr->sched_nice != task_nice(p))
+		if (fair_policy(policy) &&
+		    (attr->sched_nice != task_nice(p) ||
+		     !!attr->sched_runtime != p->se.custom_slice ||
+		     (p->se.custom_slice && attr->sched_runtime != p->se.slice)))
 			goto change;
 		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
 			goto change;
@@ -5342,6 +5353,9 @@ static int _sched_setscheduler(struct task_struct *p, int policy,
 		.sched_priority = param->sched_priority,
 		.sched_nice	= PRIO_TO_NICE(p->static_prio),
 	};
+
+	if (p->se.custom_slice)
+		attr.sched_runtime = p->se.slice;
 
 	/* Fixup the legacy SCHED_RESET_ON_FORK hack. */
 	if ((policy != SETPARAM_POLICY) && (policy & SCHED_RESET_ON_FORK)) {
@@ -5707,8 +5721,10 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
 		__getparam_dl(p, &kattr);
 	else if (task_has_rt_policy(p))
 		kattr.sched_priority = p->rt_priority;
-	else
+	else {
 		kattr.sched_nice = task_nice(p);
+		kattr.sched_runtime = p->se.slice;
+	}
 
 #ifdef CONFIG_UCLAMP_TASK
 	/*
@@ -9331,6 +9347,7 @@ void __init sched_init(void)
 	idle_thread_set_boot_cpu();
 	set_cpu_rq_start_time(smp_processor_id());
 #endif
+	init_task.se.slice = sysctl_sched_base_slice;
 	init_sched_fair_class();
 
 	init_schedstats();
