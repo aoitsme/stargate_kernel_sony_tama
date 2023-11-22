@@ -1137,7 +1137,9 @@ struct util_est {
 	unsigned int			enqueued;
 	unsigned int			ewma;
 #define UTIL_EST_WEIGHT_SHIFT		2
-};
+/* Synchronize util_est updates with util_avg without losing the low bit. */
+#define UTIL_AVG_UNCHANGED		(1U << 31)
+} __attribute__((__aligned__(sizeof(u64))));
 
 /*
  * Wake-queues are lists of tasks with a pending wakeup, whose
