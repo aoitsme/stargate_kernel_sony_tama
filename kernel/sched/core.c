@@ -784,22 +784,8 @@ unsigned int sysctl_sched_uclamp_util_min = 128;
 /* Max allowed maximum utilization */
 unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
 
-/*
- * By default RT tasks run at the maximum performance point/capacity of the
- * system. Uclamp enforces this by always setting UCLAMP_MIN of RT tasks to
- * SCHED_CAPACITY_SCALE.
- *
- * This knob allows admins to change the default behavior when uclamp is being
- * used. In battery powered devices, particularly, running at the maximum
- * capacity and frequency will increase energy consumption and shorten the
- * battery life.
- *
- * This knob only affects RT tasks that their uclamp_se->user_defined == false.
- *
- * This knob will not override the system default sched_util_clamp_min defined
- * above.
- */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = 96;
+/* Initial floor for RT tasks without an explicit UCLAMP_MIN request. */
+unsigned int sysctl_sched_uclamp_util_min_rt_default;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -1382,10 +1368,7 @@ static void __setscheduler_uclamp(struct task_struct *p,
 		if (!uclamp_reset(attr, clamp_id, uc_se))
 			continue;
 
-		/*
-		 * RT by default have a 100% boost value that could be modified
-		 * at runtime.
-		 */
+		/* Restore the current system default for RT tasks. */
 		if (unlikely(rt_task(p) && clamp_id == UCLAMP_MIN))
 			value = sysctl_sched_uclamp_util_min_rt_default;
 		else
@@ -10125,14 +10108,63 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	return &tg->css;
 }
 
+#ifdef CONFIG_UCLAMP_ASSIST
+/* Set the initial requests before publishing the new task group. */
+static void uclamp_assist(struct cgroup_subsys_state *css)
+{
+	static const struct {
+		const char *name;
+		unsigned int min_pct, max_pct;
+		bool latency_sensitive;
+	} profiles[] = {
+		{ "top-app",           1, 100, true  },
+		{ "foreground",        0, 100, false },
+		{ "dex2oat",           0,  60, false },
+		{ "background",        0,  50, false },
+		{ "system-background", 0,  50, false },
+	};
+	struct task_group *tg = css_tg(css);
+	char name[32];
+	int i;
+
+	if (!css->cgroup->kn || cgroup_name(css->cgroup, name, sizeof(name)) < 0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+		enum uclamp_id id;
+
+		if (strcmp(name, profiles[i].name))
+			continue;
+
+		static_branch_enable(&sched_uclamp_used);
+		for_each_clamp_id(id) {
+			unsigned int pct = id == UCLAMP_MIN ? profiles[i].min_pct :
+							       profiles[i].max_pct;
+
+			uclamp_se_set(&tg->uclamp_req[id],
+				      DIV_ROUND_CLOSEST(pct * SCHED_CAPACITY_SCALE, 100),
+				      false);
+			/* cpu.uclamp.* stores percentages with two decimals. */
+			tg->uclamp_pct[id] = pct * 100;
+		}
+		tg->latency_sensitive = profiles[i].latency_sensitive;
+		break;
+	}
+}
+#endif
+
 /* Expose task group only after completing cgroup initialization */
 static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 	struct task_group *parent = css_tg(css->parent);
 
-	if (parent)
+	if (parent) {
+#ifdef CONFIG_UCLAMP_ASSIST
+		uclamp_assist(css);
+#endif
 		sched_online_group(tg, parent);
+	}
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	/* Propagate the effective uclamp value for the new group */
