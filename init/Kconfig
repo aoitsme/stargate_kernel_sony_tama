@@ -949,6 +949,14 @@ config UCLAMP_TASK_GROUP
 
 	  If in doubt, say N.
 
+config UCLAMP_ASSIST
+	bool "UClamp configuration helper"
+	depends on ANDROID && UCLAMP_TASK_GROUP
+	help
+	  Set initial utilization limits and latency hints for Android CPU
+	  cgroups when they come online. Userspace can override the defaults
+	  through the cpu.uclamp.* files.
+
 config CGROUP_PIDS
 	bool "PIDs controller"
 	help
