@@ -7468,9 +7468,22 @@ static inline bool task_fits_max(struct task_struct *p, int cpu)
 
 static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
 {
-	rq->misfit_task = p->nr_cpus_allowed > 1 &&
-		capacity_orig_of(rq->cpu) < rq->rd->max_cpu_capacity.val &&
-		!task_fits_cpu(p, rq->cpu);
+	unsigned long capacity = capacity_orig_of(rq->cpu);
+	int cpu;
+
+	rq->misfit_task = 0;
+	if (p->nr_cpus_allowed == 1 || capacity >= rq->rd->max_cpu_capacity.val ||
+	    task_fits_cpu(p, rq->cpu))
+		return;
+
+	/* Check affinity only for potential misfits. Account for core_ctl. */
+	for_each_cpu_and(cpu, tsk_cpus_allowed(p), rq->rd->span) {
+		if (cpu_active(cpu) && !cpu_isolated(cpu) &&
+		    capacity_orig_of(cpu) > capacity) {
+			rq->misfit_task = 1;
+			break;
+		}
+	}
 }
 
 bool __cpu_overutilized(int cpu, int delta)
