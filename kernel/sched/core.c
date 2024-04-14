@@ -10112,10 +10112,10 @@ static void uclamp_assist(struct cgroup_subsys_state *css)
 		unsigned int min_pct, max_pct;
 		bool latency_sensitive;
 	} profiles[] = {
-		{ "top-app",           1, 100, true  },
-		{ "foreground",        0, 100, false },
-		{ "dex2oat",           0,  60, false },
-		{ "background",        0,  50, false },
+		{ "top-app",           0, 100, true  },
+		{ "foreground",        0,  80, false },
+		{ "dex2oat",           0,  30, false },
+		{ "background",        0,  30, false },
 		{ "system-background", 0,  50, false },
 	};
 	struct task_group *tg = css_tg(css);
