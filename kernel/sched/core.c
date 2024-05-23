@@ -1499,7 +1499,8 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 		sched_info_queued(rq, p);
 		psi_enqueue(p, flags & ENQUEUE_WAKEUP);
 	}
-	uclamp_rq_inc(rq, p);
+	if (!p->se.sched_delayed || (flags & ENQUEUE_DELAYED))
+		uclamp_rq_inc(rq, p);
 	p->sched_class->enqueue_task(rq, p, flags);
 	walt_update_last_enqueue(p);
 	trace_sched_enq_deq_task(p, 1, cpumask_bits(&p->cpus_allowed)[0]);
@@ -1513,7 +1514,8 @@ static inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 		sched_info_dequeued(rq, p);
 		psi_dequeue(p, flags & DEQUEUE_SLEEP);
 	}
-	uclamp_rq_dec(rq, p);
+	if (!p->se.sched_delayed)
+		uclamp_rq_dec(rq, p);
 	trace_sched_enq_deq_task(p, 0, cpumask_bits(&p->cpus_allowed)[0]);
 	return p->sched_class->dequeue_task(rq, p, flags);
 }
@@ -1528,13 +1530,19 @@ void activate_task(struct rq *rq, struct task_struct *p, int flags)
 
 void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 {
-	if (task_contributes_to_load(p))
-		rq->nr_uninterruptible++;
-
-	if (flags & DEQUEUE_SLEEP)
-		clear_ed_task(p, rq);
-
+	SCHED_WARN_ON(flags & DEQUEUE_SLEEP);
 	dequeue_task(rq, p, flags);
+}
+
+static void block_task(struct rq *rq, struct task_struct *p)
+{
+	int flags = DEQUEUE_SLEEP;
+
+	if (is_special_task_state(READ_ONCE(p->state)))
+		flags |= DEQUEUE_SPECIAL;
+	clear_ed_task(p, rq);
+	if (dequeue_task(rq, p, flags))
+		__block_task(rq, p);
 }
 
 static void update_rq_clock_task(struct rq *rq, s64 delta)
@@ -1863,6 +1871,7 @@ void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
 
 	lockdep_assert_held(&p->pi_lock);
 
+	finish_delayed_task(rq, p);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 
@@ -2547,7 +2556,10 @@ static int ttwu_remote(struct task_struct *p, int wake_flags)
 	rq = __task_rq_lock(p, &rf);
 	if (task_on_rq_queued(p)) {
 		/* check_preempt_curr() may use rq clock */
-		update_rq_clock(rq);
+		if (p->se.sched_delayed)
+			enqueue_task(rq, p, ENQUEUE_WAKEUP | ENQUEUE_DELAYED);
+		else
+			update_rq_clock(rq);
 		ttwu_do_wakeup(rq, p, wake_flags, &rf);
 		ret = 1;
 	}
@@ -2836,6 +2848,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		goto out;
 
 	trace_sched_waking(p);
+	wake_flags |= WF_TTWU;
 
 	success = 1; /* we're going to change ->state */
 	cpu = task_cpu(p);
@@ -2862,7 +2875,8 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 * current.
 	 */
 	smp_rmb();
-	if (p->on_rq && ttwu_remote(p, wake_flags))
+	/* Pairs with the final publication in __block_task(). */
+	if (smp_load_acquire(&p->on_rq) && ttwu_remote(p, wake_flags))
 		goto stat;
 
 #ifdef CONFIG_SMP
@@ -2914,6 +2928,8 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	p->sched_contributes_to_load = !!task_contributes_to_load(p);
 	p->state = TASK_WAKING;
 
+	if (p->nr_cpus_allowed > 1)
+		wake_flags |= WF_RQ_SELECTED;
 	cpu = select_task_rq(p, p->wake_cpu, SD_BALANCE_WAKE, wake_flags);
 	src_cpu = task_cpu(p);
 	if (src_cpu != cpu) {
@@ -4307,8 +4323,7 @@ static void __sched notrace __schedule(bool preempt)
 		if (unlikely(signal_pending_state(prev->state, prev))) {
 			prev->state = TASK_RUNNING;
 		} else {
-			deactivate_task(rq, prev, DEQUEUE_SLEEP);
-			prev->on_rq = 0;
+			block_task(rq, prev);
 		}
 		switch_count = &prev->nvcsw;
 	}
@@ -4634,6 +4649,7 @@ void rt_mutex_setprio(struct task_struct *p, int prio)
 		queue_flag &= ~DEQUEUE_MOVE;
 
 	prev_class = p->sched_class;
+	finish_delayed_task(rq, p);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 	if (queued)
@@ -4715,6 +4731,7 @@ void set_user_nice(struct task_struct *p, long nice)
 		p->static_prio = NICE_TO_PRIO(nice);
 		goto out_unlock;
 	}
+	finish_delayed_task(rq, p);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 	if (queued)
@@ -5251,6 +5268,7 @@ change:
 			queue_flags &= ~DEQUEUE_MOVE;
 	}
 
+	finish_delayed_task(rq, p);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 	if (queued)
@@ -6472,6 +6490,7 @@ void sched_setnuma(struct task_struct *p, int nid)
 	struct rq *rq;
 
 	rq = task_rq_lock(p, &rf);
+	finish_delayed_task(rq, p);
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 
@@ -9635,6 +9654,7 @@ void sched_move_task(struct task_struct *tsk)
 	update_rq_clock(rq);
 
 	running = task_current(rq, tsk);
+	finish_delayed_task(rq, tsk);
 	queued = task_on_rq_queued(tsk);
 
 	if (queued)
