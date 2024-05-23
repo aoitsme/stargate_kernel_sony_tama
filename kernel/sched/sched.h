@@ -698,11 +698,14 @@ struct dl_rq {
 static inline void se_update_runnable(struct sched_entity *se)
 {
 	if (!entity_is_task(se))
-		se->runnable_weight = se->my_q->h_nr_running;
+		se->runnable_weight = se->my_q->h_nr_runnable;
 }
 
 static inline long se_runnable(struct sched_entity *se)
 {
+	if (se->sched_delayed)
+		return 0;
+
 	if (entity_is_task(se))
 		return !!se->on_rq;
 	else
@@ -716,6 +719,9 @@ static inline void se_update_runnable(struct sched_entity *se) {}
 
 static inline long se_runnable(struct sched_entity *se)
 {
+	if (se->sched_delayed)
+		return 0;
+
 	return !!se->on_rq;
 }
 #endif
@@ -2005,6 +2011,20 @@ static inline void rq_last_tick_reset(struct rq *rq)
 
 extern void activate_task(struct rq *rq, struct task_struct *p, int flags);
 extern void deactivate_task(struct rq *rq, struct task_struct *p, int flags);
+
+/*
+ * Complete a sleep only when the task actually leaves the runqueue.
+ * 4.9 accounts nr_iowait in io_schedule_timeout(). A wakeup can migrate
+ * the task as soon as on_rq is cleared. This must be the last access to p.
+ */
+static inline void __block_task(struct rq *rq, struct task_struct *p)
+{
+	if (task_contributes_to_load(p))
+		rq->nr_uninterruptible++;
+	smp_store_release(&p->on_rq, 0);
+}
+
+extern void finish_delayed_task(struct rq *rq, struct task_struct *p);
 
 extern void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags);
 

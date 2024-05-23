@@ -967,7 +967,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 
 	rq = task_rq_lock(task, &rf);
 
-	if (task_on_rq_queued(task)) {
+	if (task_is_runnable(task)) {
 		task_flags = TSK_RUNNING;
 		if (task_current(rq, task))
 			task_flags |= TSK_ONCPU;
