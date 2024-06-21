@@ -1045,8 +1045,11 @@ static void uclamp_rq_bucket_update(struct rq *rq, enum uclamp_id id,
 				    struct uclamp_se *removed)
 {
 	struct uclamp_bucket *bucket = &rq->uclamp[id].bucket[removed->bucket_id];
-	unsigned int value = 0;
+	unsigned int value = UCLAMP_BUCKET_DELTA * removed->bucket_id;
 	struct task_struct *t;
+
+	if (removed->value == value)
+		return;
 
 	/* Delayed sleepers can still be on cfs_tasks but are no longer active. */
 	list_for_each_entry(t, &rq->cfs_tasks, se.group_node) {
