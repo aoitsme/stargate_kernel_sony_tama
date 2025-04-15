@@ -86,9 +86,16 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	    !cpufreq_can_do_remote_dvfs(sg_policy->policy))
 		return false;
 
-	if (unlikely(sg_policy->limits_changed)) {
-		sg_policy->limits_changed = false;
+	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
+		WRITE_ONCE(sg_policy->limits_changed, false);
 		sg_policy->need_freq_update = true;
+
+		/*
+		 * Clear the flag before reading the policy limits in
+		 * cpufreq_driver_resolve_freq(). Pairs with sugov_limits().
+		 */
+		smp_mb();
+
 		return true;
 	}
 
@@ -279,7 +286,7 @@ static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu,
 {
 	if (sg_cpu->bw_min < sg_cpu->max &&
 	    cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_min)
-		sg_policy->limits_changed = true;
+		WRITE_ONCE(sg_policy->limits_changed, true);
 }
 
 static unsigned int sugov_next_freq_single(struct sugov_cpu *sg_cpu, u64 time)
@@ -839,7 +846,9 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		raw_spin_unlock_irq(&sg_policy->update_lock);
 	}
 
-	sg_policy->limits_changed = true;
+	/* Publish policy limits before sugov_should_update_freq() sees them. */
+	smp_wmb();
+	WRITE_ONCE(sg_policy->limits_changed, true);
 }
 
 static struct cpufreq_governor schedutil_gov = {
