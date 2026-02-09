@@ -520,14 +520,11 @@ struct cfs_rq {
 	struct load_weight load;
 	unsigned int nr_running, h_nr_running, idle_h_nr_running;
 
-	s64			avg_vruntime;
-	u64			avg_load;
-
-	u64 exec_clock;
-	u64 min_vruntime;
-#ifndef CONFIG_64BIT
-	u64 min_vruntime_copy;
-#endif
+	unsigned int h_nr_runnable;
+	unsigned int sum_shift;
+	s64 sum_w_vruntime;
+	unsigned long sum_weight;
+	u64 zero_vruntime;
 
 	struct rb_root_cached tasks_timeline;
 
@@ -536,10 +533,6 @@ struct cfs_rq {
 	 * It is set to NULL otherwise (i.e when none are currently running).
 	 */
 	struct sched_entity *curr, *next;
-
-#ifdef	CONFIG_SCHED_DEBUG
-	unsigned int nr_spread_over;
-#endif
 
 #ifdef CONFIG_SMP
 	/*
@@ -1664,6 +1657,8 @@ static inline void finish_lock_switch(struct rq *rq, struct task_struct *prev)
 /*
  * wake flags
  */
+#define WF_TTWU		0x08
+#define WF_RQ_SELECTED	0x10
 #define WF_SYNC		0x01		/* waker goes to sleep after wakeup */
 #define WF_FORK		0x02		/* child wakeup after fork */
 #define WF_MIGRATED	0x4		/* internal use, task got migrated */
@@ -1702,6 +1697,8 @@ extern const u32 sched_prio_to_wmult[40];
  *
  */
 
+#define DEQUEUE_SPECIAL		0x10
+#define DEQUEUE_DELAYED		0x200
 #define DEQUEUE_SLEEP		0x01
 #define DEQUEUE_SAVE		0x02 /* matches ENQUEUE_RESTORE */
 #define DEQUEUE_MOVE		0x04 /* matches ENQUEUE_MOVE */
@@ -1719,6 +1716,7 @@ extern const u32 sched_prio_to_wmult[40];
 #endif
 #define ENQUEUE_WAKEUP_NEW	0x40
 #define ENQUEUE_INITIAL		0x80
+#define ENQUEUE_DELAYED		0x200
 
 #define RETRY_TASK		((void *)-1UL)
 

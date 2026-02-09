@@ -12,6 +12,15 @@ SCHED_FEAT(PLACE_DEADLINE_INITIAL, false)
  * 0-lag point or until is has exhausted it's slice.
  */
 SCHED_FEAT(RUN_TO_PARITY, false)
+/* Keep the remaining request relative to vruntime across migrations. */
+SCHED_FEAT(PLACE_REL_DEADLINE, false)
+/* Shorter requests can interrupt a protected slice. */
+SCHED_FEAT(PREEMPT_SHORT, true)
+SCHED_FEAT(PICK_BUDDY, true)
+SCHED_FEAT(PARANOID_AVG, false)
+/* Let an ineligible sleeper pay off negative lag before removal. */
+SCHED_FEAT(DELAY_DEQUEUE, true)
+SCHED_FEAT(DELAY_ZERO, true)
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed
@@ -32,7 +41,6 @@ SCHED_FEAT(CACHE_HOT_BUDDY, true)
 SCHED_FEAT(WAKEUP_PREEMPTION, true)
 
 SCHED_FEAT(HRTICK, false)
-SCHED_FEAT(DOUBLE_TICK, false)
 SCHED_FEAT(LB_BIAS, true)
 
 /*
