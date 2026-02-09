@@ -310,6 +310,9 @@ extern char ___assert_task_state[1 - 2*!!(
 #define task_is_stopped(task)	((task->state & __TASK_STOPPED) != 0)
 #define task_is_stopped_or_traced(task)	\
 			((task->state & (__TASK_STOPPED | __TASK_TRACED)) != 0)
+#define is_special_task_state(state) \
+	((state) & (__TASK_STOPPED | __TASK_TRACED | TASK_PARKED | TASK_DEAD))
+
 #define task_contributes_to_load(task)	\
 				((task->state & TASK_UNINTERRUPTIBLE) != 0 && \
 				 (task->flags & PF_FROZEN) == 0 && \
@@ -1640,17 +1643,26 @@ struct sched_entity {
 	struct load_weight		load;
 	struct rb_node			run_node;
 	u64				deadline;
-	u64				min_vruntime;
+	/* Copied as a unit by the augmented rbtree callbacks. */
+	struct {
+		u64			min_vruntime;
+		u64			min_slice;
+		u64			max_slice;
+	} subtree;
 
 	struct list_head		group_node;
 	unsigned char			on_rq;
 	unsigned char			custom_slice;
+	unsigned char			rel_deadline;
+	unsigned char			sched_delayed;
 
 	u64			exec_start;
 	u64			sum_exec_runtime;
 	u64			prev_sum_exec_runtime;
 	u64				vruntime;
+	/* Preserve lag across dequeue and protection across reweighting. */
 	s64				vlag;
+	u64				vprot;
 	u64				slice;
 
 	u64			nr_migrations;
@@ -4025,6 +4037,11 @@ static inline void ptrace_signal_wake_up(struct task_struct *t, bool resume)
 /*
  * Wrappers for p->thread_info->cpu access. No-op on UP.
  */
+static inline bool task_is_runnable(struct task_struct *p)
+{
+	return READ_ONCE(p->on_rq) && !READ_ONCE(p->se.sched_delayed);
+}
+
 #ifdef CONFIG_SMP
 
 static inline unsigned int task_cpu(const struct task_struct *p)
