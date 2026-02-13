@@ -7480,10 +7480,10 @@ bool __cpu_overutilized(int cpu, int delta)
 
 bool cpu_overutilized(int cpu)
 {
-	struct rq *rq = cpu_rq(cpu);
+	unsigned long rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
 
-	return !util_fits_cpu(cpu_util(cpu), uclamp_rq_get(rq, UCLAMP_MIN),
-			      uclamp_rq_get(rq, UCLAMP_MAX), cpu);
+	/* An unmet minimum hint alone does not saturate the CPU. */
+	return !util_fits_cpu(cpu_util(cpu), 0, rq_util_max, cpu);
 }
 
 #ifdef CONFIG_SCHED_TUNE
