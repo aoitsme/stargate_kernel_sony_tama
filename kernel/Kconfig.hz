@@ -56,3 +56,12 @@ config HZ
 
 config SCHED_HRTICK
 	def_bool HIGH_RES_TIMERS
+
+config MIN_BASE_SLICE_NS
+	int "Default value for min_base_slice_ns"
+	depends on SCHED_BORE
+	default 2000000
+	help
+	  BORE rounds the base slice up to the smallest multiple of the timer
+	  tick that is at least this many nanoseconds. This lower bound avoids
+	  excessive scheduling overhead. A large value increases latency.
