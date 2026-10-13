@@ -773,7 +773,11 @@ static int sugov_start(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
+	/* Serialize with both rate limit stores in governor_store(). */
+	mutex_lock(&sg_policy->tunables->attr_set.update_lock);
 	sugov_update_rate_limits(sg_policy);
+	mutex_unlock(&sg_policy->tunables->attr_set.update_lock);
+
 	sg_policy->last_freq_update_time = 0;
 	sg_policy->shared = policy_is_shared(policy);
 	sg_policy->next_freq = 0;
