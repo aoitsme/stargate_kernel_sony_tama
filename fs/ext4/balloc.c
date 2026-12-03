@@ -56,8 +56,15 @@ void ext4_get_group_no_and_offset(struct super_block *sb, ext4_fsblk_t blocknr,
 	ext4_grpblk_t offset;
 
 	blocknr = blocknr - le32_to_cpu(es->s_first_data_block);
-	offset = do_div(blocknr, EXT4_BLOCKS_PER_GROUP(sb)) >>
-		EXT4_SB(sb)->s_cluster_bits;
+	if (test_opt2(sb, STD_GROUP_SIZE)) {
+		offset = (blocknr & (EXT4_BLOCKS_PER_GROUP(sb) - 1)) >>
+			EXT4_CLUSTER_BITS(sb);
+		blocknr >>= EXT4_BLOCK_SIZE_BITS(sb) +
+			EXT4_CLUSTER_BITS(sb) + 3;
+	} else {
+		offset = do_div(blocknr, EXT4_BLOCKS_PER_GROUP(sb)) >>
+			EXT4_CLUSTER_BITS(sb);
+	}
 	if (offsetp)
 		*offsetp = offset;
 	if (blockgrpp)
