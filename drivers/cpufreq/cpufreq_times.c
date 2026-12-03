@@ -421,14 +421,14 @@ void cpufreq_acct_update_power(struct task_struct *p, cputime_t cputime)
 		p->time_in_state[state] += cputime;
 	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 
+	/* Keep the UID entry alive through concurrent-time accounting. */
+	rcu_read_lock();
 	spin_lock_irqsave(&uid_lock, flags);
 	uid_entry = find_or_register_uid_locked(uid);
 	if (uid_entry && state < uid_entry->max_state)
 		uid_entry->time_in_state[state] += cputime;
 	spin_unlock_irqrestore(&uid_lock, flags);
 
-	rcu_read_lock();
-	uid_entry = find_uid_entry_rcu(uid);
 	if (!uid_entry) {
 		rcu_read_unlock();
 		return;
