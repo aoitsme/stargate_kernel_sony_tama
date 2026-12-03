@@ -819,8 +819,10 @@ static int parse_dt_xlog_dump_list(const u32 *arr, int count,
 
 	for (i = 0, len = count * 2; i < len; i += 2) {
 		xlog_node = kzalloc(sizeof(*xlog_node), GFP_KERNEL);
-		if (!xlog_node)
+		if (!xlog_node) {
+			kfree(offsets);
 			return -ENOMEM;
+		}
 
 		xlog_node->offset.start = be32_to_cpu(arr[i]);
 		xlog_node->offset.end = be32_to_cpu(arr[i + 1]);
