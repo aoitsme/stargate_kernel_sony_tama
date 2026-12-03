@@ -16,7 +16,7 @@
 /* One slot will contain 128 pages theoretically */
 #define ZRAM_HASH_SHIFT		7
 #define ZRAM_HASH_SIZE_MIN	(1 << 10)
-#define ZRAM_HASH_SIZE_MAX	(1 << 31)
+#define ZRAM_HASH_SIZE_MAX	(1U << 31)
 
 u64 zram_dedup_dup_size(struct zram *zram)
 {
@@ -33,6 +33,12 @@ static u64 zram_dedup_checksum(unsigned char *mem)
 	return xxh64(mem, PAGE_SIZE, 0);
 }
 
+static struct zram_hash *zram_dedup_hash(struct zram *zram, u64 checksum)
+{
+	/* xxh64 is already mixed; scale its low word without division. */
+	return &zram->hash[reciprocal_scale((u32)checksum, zram->hash_size)];
+}
+
 void zram_dedup_insert(struct zram *zram, struct zram_entry *new,
 				u64 checksum)
 {
@@ -45,7 +51,7 @@ void zram_dedup_insert(struct zram *zram, struct zram_entry *new,
 		return;
 
 	new->checksum = checksum;
-	hash = &zram->hash[checksum % zram->hash_size];
+	hash = zram_dedup_hash(zram, checksum);
 	rb_root = &hash->rb_root;
 
 	spin_lock(&hash->lock);
@@ -95,7 +101,7 @@ static unsigned long zram_dedup_put(struct zram *zram,
 	unsigned long val;
 
 	checksum = entry->checksum;
-	hash = &zram->hash[checksum % zram->hash_size];
+	hash = zram_dedup_hash(zram, checksum);
 
 	spin_lock(&hash->lock);
 
@@ -162,7 +168,7 @@ static struct zram_entry *zram_dedup_get(struct zram *zram,
 	struct zram_entry *entry;
 	struct rb_node *rb_node;
 
-	hash = &zram->hash[checksum % zram->hash_size];
+	hash = zram_dedup_hash(zram, checksum);
 
 	spin_lock(&hash->lock);
 	rb_node = hash->rb_root.rb_node;
@@ -223,7 +229,7 @@ bool zram_dedup_put_entry(struct zram *zram, struct zram_entry *entry)
 
 int zram_dedup_init(struct zram *zram, size_t num_pages)
 {
-	int i;
+	size_t i;
 	struct zram_hash *hash;
 
 	if (!zram_dedup_enabled(zram))
