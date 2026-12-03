@@ -2759,6 +2759,16 @@ static int mdss_mdp_probe(struct platform_device *pdev)
 	if (mdata == NULL)
 		return -ENOMEM;
 
+	mdata->mdp_irq_mask = devm_kcalloc(&pdev->dev,
+			ARRAY_SIZE(mdp_intr_reg), sizeof(u32), GFP_KERNEL);
+	if (!mdata->mdp_irq_mask)
+		return -ENOMEM;
+
+	mdp_intr_cb = devm_kcalloc(&pdev->dev, ARRAY_SIZE(mdp_irq_map),
+				   sizeof(*mdp_intr_cb), GFP_KERNEL);
+	if (!mdp_intr_cb)
+		return -ENOMEM;
+
 	pdev->id = 0;
 	mdata->pdev = pdev;
 	platform_set_drvdata(pdev, mdata);
@@ -2971,16 +2981,6 @@ static int mdss_mdp_probe(struct platform_device *pdev)
 		for (i = 1; i < num_of_display_on; i++)
 			mdss_mdp_footswitch_ctrl_splash(true);
 	}
-
-	mdp_intr_cb  = kcalloc(ARRAY_SIZE(mdp_irq_map),
-			sizeof(struct intr_callback), GFP_KERNEL);
-	if (mdp_intr_cb == NULL)
-		return -ENOMEM;
-
-	mdss_res->mdp_irq_mask = kcalloc(ARRAY_SIZE(mdp_intr_reg),
-			sizeof(u32), GFP_KERNEL);
-	if (mdss_res->mdp_irq_mask == NULL)
-		return -ENOMEM;
 
 	pr_info("mdss version = 0x%x, bootloader display is %s, num %d, intf_sel=0x%08x\n",
 		mdata->mdp_rev, num_of_display_on ? "on" : "off",
