@@ -2216,6 +2216,7 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	enum scan_balance scan_balance;
 	unsigned long anon, file;
 	unsigned long ap, fp;
+	unsigned long anon_rotated, file_rotated;
 	enum lru_list lru;
 
 	/* If we have no swap space, do not bother scanning anon pages. */
@@ -2338,11 +2339,13 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	 * each list that were recently referenced and in active use.
 	 */
 	ap = anon_prio * (reclaim_stat->recent_scanned[0] + 1);
-	ap /= reclaim_stat->recent_rotated[0] + 1;
-
 	fp = file_prio * (reclaim_stat->recent_scanned[1] + 1);
-	fp /= reclaim_stat->recent_rotated[1] + 1;
+	anon_rotated = reclaim_stat->recent_rotated[0] + 1;
+	file_rotated = reclaim_stat->recent_rotated[1] + 1;
 	spin_unlock_irq(&pgdat->lru_lock);
+
+	ap /= anon_rotated;
+	fp /= file_rotated;
 
 	fraction[0] = ap;
 	fraction[1] = fp;
