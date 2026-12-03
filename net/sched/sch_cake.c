@@ -1280,11 +1280,8 @@ static struct sk_buff *cake_ack_filter(struct cake_sched_data *q,
 
 	skb = flow->tail;
 	tcph = cake_get_tcphdr(skb, _tcph, sizeof(_tcph));
-	iph = cake_get_iphdr(skb, &_iph);
 	if (!tcph)
 		return NULL;
-
-	cake_tcph_get_tstamp(tcph, &tstamp, &tsecr);
 
 	/* the 'triggering' packet need only have the ACK flag set.
 	 * also check that SYN is not set, as there won't be any previous ACKs.
@@ -1292,6 +1289,9 @@ static struct sk_buff *cake_ack_filter(struct cake_sched_data *q,
 	if ((tcp_flag_word(tcph) &
 	     (TCP_FLAG_ACK | TCP_FLAG_SYN)) != TCP_FLAG_ACK)
 		return NULL;
+
+	iph = cake_get_iphdr(skb, &_iph);
+	cake_tcph_get_tstamp(tcph, &tstamp, &tsecr);
 
 	/* the 'triggering' ACK is at the tail of the queue, we have already
 	 * returned if it is the only packet in the flow. loop through the rest
@@ -1301,14 +1301,17 @@ static struct sk_buff *cake_ack_filter(struct cake_sched_data *q,
 	for (skb_check = flow->head;
 	     skb_check && skb_check != skb;
 	     skb_prev = skb_check, skb_check = skb_check->next) {
-		iph_check = cake_get_iphdr(skb_check, &_iph_check);
 		tcph_check = cake_get_tcphdr(skb_check, &_tcph_check,
 					     sizeof(_tcph_check));
+		if (!tcph_check)
+			continue;
+
+		iph_check = cake_get_iphdr(skb_check, &_iph_check);
 
 		/* only TCP packets with matching 5-tuple are eligible, and only
 		 * drop safe headers
 		 */
-		if (!tcph_check || iph->version != iph_check->version ||
+		if (iph->version != iph_check->version ||
 		    tcph_check->source != tcph->source ||
 		    tcph_check->dest != tcph->dest)
 			continue;
@@ -1351,9 +1354,9 @@ static struct sk_buff *cake_ack_filter(struct cake_sched_data *q,
 		 * avoid parsing SACK options of packets we are going to exclude
 		 * anyway.
 		 */
-		if (!cake_tcph_may_drop(tcph_check, tstamp, tsecr) ||
-		    (seglen - __tcp_hdrlen(tcph_check)) != 0 ||
-		    after(ntohl(tcph_check->ack_seq), ntohl(tcph->ack_seq)))
+		if ((seglen - __tcp_hdrlen(tcph_check)) != 0 ||
+		    after(ntohl(tcph_check->ack_seq), ntohl(tcph->ack_seq)) ||
+		    !cake_tcph_may_drop(tcph_check, tstamp, tsecr))
 			continue;
 
 		/* Check SACK options. The triggering packet must SACK more data
