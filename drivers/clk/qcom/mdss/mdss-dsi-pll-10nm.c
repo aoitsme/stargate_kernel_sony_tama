@@ -1393,6 +1393,7 @@ static int bit_clk_set_div(void *context, unsigned int reg, unsigned int div)
 }
 
 static struct regmap_config dsi_pll_10nm_config = {
+	.name = "pll",
 	.reg_bits = 32,
 	.reg_stride = 4,
 	.val_bits = 32,
@@ -2066,6 +2067,7 @@ int dsi_pll_clock_register_10nm(struct platform_device *pdev,
 	struct clk_onecell_data *clk_data;
 	int num_clks = ARRAY_SIZE(mdss_dsi_pllcc_10nm);
 	struct regmap *rmap;
+	struct regmap_config phy_config = dsi_phy_10nm_config;
 
 	if (!pdev || !pdev->dev.of_node ||
 		!pll_res || !pll_res->pll_base || !pll_res->phy_base) {
@@ -2102,30 +2104,47 @@ int dsi_pll_clock_register_10nm(struct platform_device *pdev,
 	if (ndx == 0) {
 		rmap = devm_regmap_init(&pdev->dev, &pll_regmap_bus,
 				pll_res, &dsi_pll_10nm_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_pll_out_div.clkr.regmap = rmap;
 		dsi0pll_shadow_pll_out_div.clkr.regmap = rmap;
 
+		phy_config.name = "bitclk_src";
 		rmap = devm_regmap_init(&pdev->dev, &bitclk_src_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_bitclk_src.clkr.regmap = rmap;
 		dsi0pll_shadow_bitclk_src.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_src";
 		rmap = devm_regmap_init(&pdev->dev, &pclk_src_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_pclk_src.clkr.regmap = rmap;
 		dsi0pll_shadow_pclk_src.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_mux";
 		rmap = devm_regmap_init(&pdev->dev, &mdss_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_pclk_mux.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_src_mux";
 		rmap = devm_regmap_init(&pdev->dev, &pclk_src_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_pclk_src_mux.clkr.regmap = rmap;
 		dsi0pll_shadow_pclk_src_mux.clkr.regmap = rmap;
 
+		phy_config.name = "byteclk_mux";
 		rmap = devm_regmap_init(&pdev->dev, &mdss_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi0pll_byteclk_mux.clkr.regmap = rmap;
 
 		dsi0pll_vco_clk.priv = pll_res;
@@ -2149,30 +2168,47 @@ int dsi_pll_clock_register_10nm(struct platform_device *pdev,
 	} else {
 		rmap = devm_regmap_init(&pdev->dev, &pll_regmap_bus,
 				pll_res, &dsi_pll_10nm_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_pll_out_div.clkr.regmap = rmap;
 		dsi1pll_shadow_pll_out_div.clkr.regmap = rmap;
 
+		phy_config.name = "bitclk_src";
 		rmap = devm_regmap_init(&pdev->dev, &bitclk_src_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_bitclk_src.clkr.regmap = rmap;
 		dsi1pll_shadow_bitclk_src.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_src";
 		rmap = devm_regmap_init(&pdev->dev, &pclk_src_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_pclk_src.clkr.regmap = rmap;
 		dsi1pll_shadow_pclk_src.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_mux";
 		rmap = devm_regmap_init(&pdev->dev, &mdss_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_pclk_mux.clkr.regmap = rmap;
 
+		phy_config.name = "pclk_src_mux";
 		rmap = devm_regmap_init(&pdev->dev, &pclk_src_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_pclk_src_mux.clkr.regmap = rmap;
 		dsi1pll_shadow_pclk_src_mux.clkr.regmap = rmap;
 
+		phy_config.name = "byteclk_mux";
 		rmap = devm_regmap_init(&pdev->dev, &mdss_mux_regmap_bus,
-				pll_res, &dsi_phy_10nm_config);
+				pll_res, &phy_config);
+		if (IS_ERR(rmap))
+			goto regmap_init_fail;
 		dsi1pll_byteclk_mux.clkr.regmap = rmap;
 
 		dsi1pll_vco_clk.priv = pll_res;
@@ -2199,6 +2235,10 @@ int dsi_pll_clock_register_10nm(struct platform_device *pdev,
 
 		return rc;
 	}
+	goto clk_register_fail;
+
+regmap_init_fail:
+	rc = PTR_ERR(rmap);
 clk_register_fail:
 	devm_kfree(&pdev->dev, clk_data->clks);
 	devm_kfree(&pdev->dev, clk_data);
