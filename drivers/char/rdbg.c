@@ -18,6 +18,7 @@
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/of_gpio.h>
+#include <linux/platform_device.h>
 #include <soc/qcom/smem.h>
 #include <linux/uaccess.h>
 #include <linux/interrupt.h>
@@ -1002,24 +1003,35 @@ static const struct file_operations rdbg_fops = {
 
 static int register_smp2p(char *node_name, struct gpio_info *gpio_info_ptr)
 {
-	struct device_node *node = NULL;
-	int cnt = 0;
-	int id = 0;
+	struct device_node *node;
+	int id, irq, ret = -EINVAL;
+
+	if (!gpio_info_ptr)
+		return -EINVAL;
 
 	node = of_find_compatible_node(NULL, NULL, node_name);
-	if (node) {
-		cnt = of_gpio_count(node);
-		if (cnt && gpio_info_ptr) {
-			id = of_get_gpio(node, 0);
-			gpio_info_ptr->gpio_base_id = id;
-			gpio_info_ptr->irq_base_id = gpio_to_irq(id);
-			return 0;
-		}
+	if (!node)
+		return -ENODEV;
+
+	id = of_get_gpio(node, 0);
+	if (id < 0) {
+		ret = id;
+		goto out;
 	}
-	return -EINVAL;
+	irq = gpio_to_irq(id);
+	if (irq < 0) {
+		ret = irq;
+		goto out;
+	}
+	gpio_info_ptr->gpio_base_id = id;
+	gpio_info_ptr->irq_base_id = irq;
+	ret = 0;
+out:
+	of_node_put(node);
+	return ret;
 }
 
-static int __init rdbg_init(void)
+static int rdbg_probe(struct platform_device *pdev)
 {
 	int err = 0;
 	struct rdbg_device *rdbgdevice = &g_rdbg_instance;
@@ -1086,8 +1098,11 @@ static int __init rdbg_init(void)
 			goto device_bail;
 		}
 
-		if (register_smp2p(node_name,
-			&rdbgdevice->rdbg_data[minor].in)) {
+		err = register_smp2p(node_name,
+				     &rdbgdevice->rdbg_data[minor].in);
+		if (err) {
+			if (err == -EPROBE_DEFER)
+				goto device_bail;
 			pr_debug("No incoming device tree entry found for %s",
 				proc_info[minor].name);
 			continue;
@@ -1100,11 +1115,12 @@ static int __init rdbg_init(void)
 			goto device_bail;
 		}
 
-		if (register_smp2p(node_name,
-			&rdbgdevice->rdbg_data[minor].out)) {
-			pr_err("No outgoing device tree entry found for %s",
-				proc_info[minor].name);
-			err = -EINVAL;
+		err = register_smp2p(node_name,
+				     &rdbgdevice->rdbg_data[minor].out);
+		if (err) {
+			if (err != -EPROBE_DEFER)
+				pr_err("No outgoing device tree entry found for %s",
+				       proc_info[minor].name);
 			goto device_bail;
 		}
 
@@ -1129,6 +1145,7 @@ static int __init rdbg_init(void)
 		goto class_bail;
 	}
 
+	err = 0;
 	goto name_bail;
 
 device_bail:
@@ -1151,7 +1168,7 @@ bail:
 	return err;
 }
 
-static void __exit rdbg_exit(void)
+static int rdbg_remove(struct platform_device *pdev)
 {
 	struct rdbg_device *rdbgdevice = &g_rdbg_instance;
 	int minor;
@@ -1164,8 +1181,43 @@ static void __exit rdbg_exit(void)
 	}
 	class_destroy(rdbgdevice->class);
 	cdev_del(&rdbgdevice->cdev);
-	unregister_chrdev_region(rdbgdevice->dev_no, 1);
+	unregister_chrdev_region(rdbgdevice->dev_no, rdbgdevice->num_devices);
 	kfree(rdbgdevice->rdbg_data);
+	return 0;
+}
+
+static struct platform_driver rdbg_driver = {
+	.probe = rdbg_probe,
+	.remove = rdbg_remove,
+	.driver = {
+		.name = "msm_rdbg",
+	},
+};
+
+static struct platform_device *rdbg_pdev;
+
+static int __init rdbg_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&rdbg_driver);
+	if (ret)
+		return ret;
+
+	rdbg_pdev = platform_device_register_simple("msm_rdbg", -1, NULL, 0);
+	if (IS_ERR(rdbg_pdev)) {
+		ret = PTR_ERR(rdbg_pdev);
+		platform_driver_unregister(&rdbg_driver);
+		return ret;
+	}
+
+	return 0;
+}
+
+static void __exit rdbg_exit(void)
+{
+	platform_device_unregister(rdbg_pdev);
+	platform_driver_unregister(&rdbg_driver);
 }
 
 module_init(rdbg_init);
