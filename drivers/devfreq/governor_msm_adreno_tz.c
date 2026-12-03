@@ -93,19 +93,23 @@ static ssize_t gpu_load_show(struct device *dev,
 		char *buf)
 {
 	unsigned long sysfs_busy_perc = 0;
+	unsigned long total, relative_busy;
 	/*
 	 * Average out the samples taken since last read
 	 * This will keep the average value in sync with
 	 * with the client sampling duration.
 	 */
 	spin_lock(&sample_lock);
-	if (acc_total)
-		sysfs_busy_perc = (acc_relative_busy * 100) / acc_total;
+	total = acc_total;
+	relative_busy = acc_relative_busy;
 
 	/* Reset the parameters */
 	acc_total = 0;
 	acc_relative_busy = 0;
 	spin_unlock(&sample_lock);
+	if (total)
+		sysfs_busy_perc = (relative_busy * 100) / total;
+
 	return snprintf(buf, PAGE_SIZE, "%lu\n", sysfs_busy_perc);
 }
 
@@ -152,6 +156,9 @@ void compute_work_load(struct devfreq_dev_status *stats,
 {
 	u64 busy;
 
+	busy = (u64)stats->busy_time * stats->current_frequency;
+	do_div(busy, devfreq->profile->freq_table[0]);
+
 	spin_lock(&sample_lock);
 	/*
 	 * Keep collecting the stats till the client
@@ -159,8 +166,6 @@ void compute_work_load(struct devfreq_dev_status *stats,
 	 * is done when the entry is read
 	 */
 	acc_total += stats->total_time;
-	busy = (u64)stats->busy_time * stats->current_frequency;
-	do_div(busy, devfreq->profile->freq_table[0]);
 	acc_relative_busy += busy;
 
 	spin_unlock(&sample_lock);
