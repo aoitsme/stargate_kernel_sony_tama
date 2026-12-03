@@ -7645,8 +7645,6 @@ static int clearpad_drm_notifier_callback(struct notifier_block *self,
 			switch (blank) {
 			case DRM_BLANK_POWERDOWN:
 				clearpad_cb_early_powerdown_handler(this);
-				if (clearpad_set_suspend_mode(this))
-					LOGE(this, "failed to set suspend mode\n");
 				if (this->watchdog.enabled)
 					cancel_delayed_work(&this->watchdog.work);
 				break;
