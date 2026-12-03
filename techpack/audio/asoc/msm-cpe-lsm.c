@@ -14,6 +14,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/device.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/kthread.h>
@@ -931,6 +932,8 @@ static int msm_cpe_lsm_close(struct snd_pcm_substream *substream)
 		return rc;
 	}
 
+	kvfree(session->snd_model_data);
+	kfree(session->conf_levels);
 	lsm_ops->lsm_dealloc_session(cpe->core_handle, session);
 	runtime->private_data = NULL;
 	mutex_destroy(&lsm_d->lsm_api_lock);
@@ -944,6 +947,9 @@ static int msm_cpe_lsm_get_conf_levels(
 		u8 *conf_levels_ptr)
 {
 	int rc = 0;
+
+	kfree(session->conf_levels);
+	session->conf_levels = NULL;
 
 	if (session->num_confidence_levels <= 0) {
 		pr_debug("%s: conf_levels (%u), skip set params\n",
@@ -1180,6 +1186,9 @@ static int msm_cpe_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 			"%s: %s\n",
 			__func__, "SNDRV_LSM_REG_SND_MODEL_V2");
 
+		if (session->snd_model_data)
+			return -EBUSY;
+
 		memcpy(&snd_model, arg,
 			sizeof(struct snd_lsm_sound_model_v2));
 
@@ -1210,7 +1219,7 @@ static int msm_cpe_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 				"%s: copy_from_user failed for snd_model\n",
 				__func__);
 			kfree(session->conf_levels);
-			kfree(session->snd_model_data);
+			kvfree(session->snd_model_data);
 			session->conf_levels = NULL;
 			session->snd_model_data = NULL;
 			return -EFAULT;
@@ -1222,7 +1231,7 @@ static int msm_cpe_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 			dev_err(rtd->dev,
 				"%s: shared memory allocation failed, err = %d\n",
 			       __func__, rc);
-			kfree(session->snd_model_data);
+			kvfree(session->snd_model_data);
 			kfree(session->conf_levels);
 			session->snd_model_data = NULL;
 			session->conf_levels = NULL;
@@ -1237,7 +1246,7 @@ static int msm_cpe_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 				"%s: snd_model_reg failed, err = %d\n",
 			       __func__, rc);
 			lsm_ops->lsm_shmem_dealloc(cpe->core_handle, session);
-			kfree(session->snd_model_data);
+			kvfree(session->snd_model_data);
 			kfree(session->conf_levels);
 			session->snd_model_data = NULL;
 			session->conf_levels = NULL;
@@ -1300,7 +1309,7 @@ static int msm_cpe_lsm_ioctl_shared(struct snd_pcm_substream *substream,
 			return rc;
 		}
 
-		kfree(session->snd_model_data);
+		kvfree(session->snd_model_data);
 		kfree(session->conf_levels);
 		session->snd_model_data = NULL;
 		session->conf_levels = NULL;
@@ -1908,6 +1917,9 @@ static int msm_cpe_lsm_reg_model(struct snd_pcm_substream *substream,
 	session = lsm_d->lsm_session;
 	lsm_ops = &cpe->lsm_ops;
 
+	if (session->snd_model_data)
+		return -EBUSY;
+
 	lsm_ops->lsm_get_snd_model_offset(cpe->core_handle,
 			session, &offset);
 	/* Check if 'p_info->param_size + offset' crosses U32_MAX. */
@@ -1959,7 +1971,8 @@ dealloc_shmem:
 	lsm_ops->lsm_shmem_dealloc(cpe->core_handle, session);
 
 free_snd_model_data:
-	vfree(session->snd_model_data);
+	kvfree(session->snd_model_data);
+	session->snd_model_data = NULL;
 	return rc;
 }
 
@@ -1989,6 +2002,10 @@ static int msm_cpe_lsm_dereg_model(struct snd_pcm_substream *substream,
 		dev_err(rtd->dev,
 			"%s: dereg_snd_model failed\n",
 			__func__);
+	else {
+		kvfree(session->snd_model_data);
+		session->snd_model_data = NULL;
+	}
 	return lsm_ops->lsm_shmem_dealloc(cpe->core_handle, session);
 }
 
