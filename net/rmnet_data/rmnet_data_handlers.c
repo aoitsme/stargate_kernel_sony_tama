@@ -351,8 +351,8 @@ static rx_handler_result_t __rmnet_deliver_skb
 		skb->pkt_type = PACKET_HOST;
 		skb_set_mac_header(skb, 0);
 
-		if (rmnet_check_skb_can_gro(skb) &&
-		    (skb->dev->features & NETIF_F_GRO)) {
+		if ((skb->dev->features & NETIF_F_GRO) &&
+		    rmnet_check_skb_can_gro(skb)) {
 			napi = get_current_napi_context();
 
 			skb_size = skb->len;
