@@ -177,11 +177,7 @@ void kgsl_pwrscale_midframe_timer_restart(struct kgsl_device *device)
 	if (kgsl_midframe) {
 		WARN_ON(!mutex_is_locked(&device->mutex));
 
-		/* If the timer is already running, stop it */
-		if (hrtimer_active(&kgsl_midframe->timer))
-			hrtimer_cancel(
-				&kgsl_midframe->timer);
-
+		/* hrtimer_start() also reprograms an already queued timer. */
 		hrtimer_start(&kgsl_midframe->timer,
 				ns_to_ktime(KGSL_GOVERNOR_CALL_INTERVAL
 					* NSEC_PER_USEC), HRTIMER_MODE_REL);
