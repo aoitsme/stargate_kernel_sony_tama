@@ -1615,7 +1615,7 @@ static int qpnp_adc_tm_set_mode(struct qpnp_adc_tm_sensor *adc_tm,
 fail:
 	mutex_unlock(&chip->adc->adc_lock);
 
-	return 0;
+	return rc;
 }
 
 static int qpnp_adc_tm_activate_trip_type(struct qpnp_adc_tm_sensor *adc_tm,
@@ -1709,8 +1709,18 @@ static int qpnp_adc_tm_set_trip_temp(void *data, int low_temp, int high_temp)
 		tm_config.low_thr_temp = low_temp;
 
 	if ((high_temp == INT_MAX) && (low_temp == INT_MIN)) {
-		pr_err("No trips to set\n");
-		return -EINVAL;
+		rc = qpnp_adc_tm_activate_trip_type(
+			adc_tm, ADC_TM_TRIP_HIGH_WARM,
+			THERMAL_TRIP_ACTIVATION_DISABLED);
+		if (rc)
+			return rc;
+		rc = qpnp_adc_tm_activate_trip_type(
+			adc_tm, ADC_TM_TRIP_LOW_COOL,
+			THERMAL_TRIP_ACTIVATION_DISABLED);
+		if (rc)
+			return rc;
+
+		return qpnp_adc_tm_set_mode(adc_tm, THERMAL_DEVICE_DISABLED);
 	}
 
 	pr_debug("requested a high - %d and low - %d\n",
