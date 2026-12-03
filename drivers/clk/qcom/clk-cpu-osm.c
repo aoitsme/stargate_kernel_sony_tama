@@ -706,7 +706,8 @@ osm_set_index(struct clk_osm *c, unsigned int index)
 	if (!rate)
 		return;
 
-	clk_set_rate(c->hw.clk, clk_round_rate(c->hw.clk, rate));
+	/* clk_set_rate() already determines the supported clock rate. */
+	clk_set_rate(c->hw.clk, rate);
 }
 
 static int
