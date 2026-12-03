@@ -247,6 +247,7 @@ struct tcs3490_chip {
     int irq_pending;
     bool unpowered;
     bool als_enabled;
+	bool vdd_enabled;
 	bool is_register_regulator_cam_vio_notify;
 	int als_thres_enabled;
 	int als_switch_ch_enabled;
@@ -1272,6 +1273,8 @@ static int tcs3490_sensor_cam_io_notifier_call(struct notifier_block *self,
 
 	if (event & REGULATOR_EVENT_DISABLE) {
 		chip = container_of(self, struct tcs3490_chip, cam_io_regulator_cb);
+		if (!chip->vdd_enabled)
+			return NOTIFY_OK;
 		dev_info(&chip->client->dev,
 			"%s REGULATOR_EVENT_DISABLE occurred event \n", __func__);
 		if (chip->vdd_supply_enable)
@@ -1279,6 +1282,7 @@ static int tcs3490_sensor_cam_io_notifier_call(struct notifier_block *self,
 		else if (chip->gpio_vdd_enable)
 			rc = regulator_disable(chip->gpio_vdd);
 		if (!rc) {
+			chip->vdd_enabled = false;
 			chip->unpowered = true;
 			dev_info(&chip->client->dev,
 				"%s: Regulator vdd disable OK", __func__);
@@ -1296,21 +1300,26 @@ static int tcs3490_pltf_power_on(struct tcs3490_chip *chip)
 	int rc = 0;
 
 	mutex_lock(&chip->lock);
-	if (chip->vdd_supply_enable)
-		rc = regulator_enable(chip->vdd);
-	else if (chip->gpio_vdd_enable)
-		rc = regulator_enable(chip->gpio_vdd);
+	/* Drain the old VIO notifier before acquiring or reusing VDD. */
+	if (chip->is_register_regulator_cam_vio_notify) {
+		regulator_unregister_notifier(chip->vio,
+					      &chip->cam_io_regulator_cb);
+		chip->is_register_regulator_cam_vio_notify = false;
+	}
+	if (!chip->vdd_enabled) {
+		if (chip->vdd_supply_enable)
+			rc = regulator_enable(chip->vdd);
+		else if (chip->gpio_vdd_enable)
+			rc = regulator_enable(chip->gpio_vdd);
+		if (!rc)
+			chip->vdd_enabled = true;
+	}
 	if (rc) {
 		dev_err(&chip->client->dev,
 			"Regulator vdd enable failed rc=%d\n", rc);
 		chip->unpowered = true;
 		mutex_unlock(&chip->lock);
 	} else {
-		if (chip->is_register_regulator_cam_vio_notify) {
-			regulator_unregister_notifier(chip->vio,
-				&(chip->cam_io_regulator_cb));
-			chip->is_register_regulator_cam_vio_notify = false;
-		}
 		if (chip->vio_supply_enable)
 			rc = regulator_enable(chip->vio);
 		if (rc) {
@@ -1384,12 +1393,14 @@ static int tcs3490_pltf_power_off(struct tcs3490_chip *chip)
 			dev_info(&chip->client->dev,
 				"%s: Regulator vio disable OK", __func__);
 	}
-	if (!chip->is_register_regulator_cam_vio_notify) {
+	if (!chip->is_register_regulator_cam_vio_notify && chip->vdd_enabled) {
 		if (chip->vdd_supply_enable)
 			rc = regulator_disable(chip->vdd);
 		else if (chip->gpio_vdd_enable)
 			rc = regulator_disable(chip->gpio_vdd);
 
+		if (!rc)
+			chip->vdd_enabled = false;
 		if (!rc && !rc2)
 			chip->unpowered = true;
 	}
