@@ -2049,7 +2049,7 @@ static void bitmap_iommu_release_mapping(struct kref *kref)
 	struct dma_iommu_mapping *mapping =
 		container_of(kref, struct dma_iommu_mapping, kref);
 
-	kfree(mapping->bitmap);
+	kvfree(mapping->bitmap);
 	iommu_domain_free(mapping->domain);
 	kfree(mapping);
 }
