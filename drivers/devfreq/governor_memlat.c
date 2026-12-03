@@ -236,13 +236,13 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
 	hw->get_cnt(hw);
 
 	for (i = 0; i < hw->num_cores; i++) {
+		if (!hw->core_stats[i].freq)
+			continue;
+
 		ratio = hw->core_stats[i].inst_count;
 
 		if (hw->core_stats[i].mem_count)
 			ratio /= hw->core_stats[i].mem_count;
-
-		if (!hw->core_stats[i].freq)
-			continue;
 
 		trace_memlat_dev_meas(dev_name(df->dev.parent),
 					hw->core_stats[i].id,
