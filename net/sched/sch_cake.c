@@ -757,10 +757,12 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 	if (flow_mode & CAKE_FLOW_NAT_FLAG)
 		cake_update_flowkeys(&keys, skb);
 
-	srchost_hash = jhash_1word((__force u32)keys.src, q->perturb);
-	dsthost_hash = jhash_1word((__force u32)keys.dst, q->perturb);
+	if (!host_override && (flow_mode & CAKE_FLOW_SRC_IP))
+		srchost_hash = jhash_1word((__force u32)keys.src, q->perturb);
+	if (!host_override && (flow_mode & CAKE_FLOW_DST_IP))
+		dsthost_hash = jhash_1word((__force u32)keys.dst, q->perturb);
 
-	if (flow_mode & CAKE_FLOW_FLOWS)
+	if (!flow_override && (flow_mode & CAKE_FLOW_FLOWS))
 		flow_hash = jhash_3words((__force u32)keys.dst, (__force u32)keys.src ^ keys.ip_proto, (__force u32)keys.ports, q->perturb);
 
 #else
@@ -778,6 +780,9 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 	if (flow_mode & CAKE_FLOW_NAT_FLAG)
 		cake_update_flowkeys(&keys, skb);
 
+	if (host_override || !(flow_mode & CAKE_FLOW_HOSTS))
+		goto skip_host_hash;
+
 	/* flow_hash_from_keys() sorts the addresses by value, so we have
 	 * to preserve their order in a separate data structure to treat
 	 * src and dst host addresses as independently selectable.
@@ -794,20 +799,24 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 	switch (host_keys.control.addr_type) {
 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
 		host_keys.addrs.v4addrs.src = 0;
-		dsthost_hash = flow_hash_from_keys(&host_keys);
+		if (flow_mode & CAKE_FLOW_DST_IP)
+			dsthost_hash = flow_hash_from_keys(&host_keys);
 		host_keys.addrs.v4addrs.src = keys.addrs.v4addrs.src;
 		host_keys.addrs.v4addrs.dst = 0;
-		srchost_hash = flow_hash_from_keys(&host_keys);
+		if (flow_mode & CAKE_FLOW_SRC_IP)
+			srchost_hash = flow_hash_from_keys(&host_keys);
 		break;
 
 	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
 		memset(&host_keys.addrs.v6addrs.src, 0,
 		       sizeof(host_keys.addrs.v6addrs.src));
-		dsthost_hash = flow_hash_from_keys(&host_keys);
+		if (flow_mode & CAKE_FLOW_DST_IP)
+			dsthost_hash = flow_hash_from_keys(&host_keys);
 		host_keys.addrs.v6addrs.src = keys.addrs.v6addrs.src;
 		memset(&host_keys.addrs.v6addrs.dst, 0,
 		       sizeof(host_keys.addrs.v6addrs.dst));
-		srchost_hash = flow_hash_from_keys(&host_keys);
+		if (flow_mode & CAKE_FLOW_SRC_IP)
+			srchost_hash = flow_hash_from_keys(&host_keys);
 		break;
 
 	default:
@@ -815,10 +824,11 @@ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
 		srchost_hash = 0;
 	}
 
+skip_host_hash:
 	/* This *must* be after the above switch, since as a
 	 * side-effect it sorts the src and dst addresses.
 	 */
-	if (flow_mode & CAKE_FLOW_FLOWS)
+	if (!flow_override && (flow_mode & CAKE_FLOW_FLOWS))
 		flow_hash = flow_hash_from_keys(&keys);
 #endif
 
