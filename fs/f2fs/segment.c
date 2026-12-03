@@ -16,6 +16,8 @@
 #include <linux/freezer.h>
 #include <linux/sched.h>
 
+#include <asm/unaligned.h>
+
 #include "f2fs.h"
 #include "segment.h"
 #include "node.h"
@@ -32,56 +34,19 @@ static struct kmem_cache *inmem_entry_slab;
 
 static unsigned long __reverse_ulong(unsigned char *str)
 {
-	unsigned long tmp = 0;
-	int shift = 24, idx = 0;
-
 #if BITS_PER_LONG == 64
-	shift = 56;
+	return get_unaligned_be64(str);
+#else
+	return get_unaligned_be32(str);
 #endif
-	while (shift >= 0) {
-		tmp |= (unsigned long)str[idx++] << shift;
-		shift -= BITS_PER_BYTE;
-	}
-	return tmp;
 }
 
 /*
- * __reverse_ffs is copied from include/asm-generic/bitops/__ffs.h since
- * MSB and LSB are reversed in a byte by f2fs_set_bit.
+ * Find the first set bit from the MSB. Callers ensure word is nonzero.
  */
 static inline unsigned long __reverse_ffs(unsigned long word)
 {
-	int num = 0;
-
-#if BITS_PER_LONG == 64
-	if ((word & 0xffffffff00000000UL) == 0)
-		num += 32;
-	else
-		word >>= 32;
-#endif
-	if ((word & 0xffff0000) == 0)
-		num += 16;
-	else
-		word >>= 16;
-
-	if ((word & 0xff00) == 0)
-		num += 8;
-	else
-		word >>= 8;
-
-	if ((word & 0xf0) == 0)
-		num += 4;
-	else
-		word >>= 4;
-
-	if ((word & 0xc) == 0)
-		num += 2;
-	else
-		word >>= 2;
-
-	if ((word & 0x2) == 0)
-		num += 1;
-	return num;
+	return BITS_PER_LONG - 1 - __fls(word);
 }
 
 /*
