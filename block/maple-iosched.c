@@ -303,10 +303,6 @@ static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
 	}
 	eq->elevator_data = mdata;
 
-	mdata->msm_drm_notif.notifier_call = msm_drm_notifier_cb;
-	mdata->msm_drm_notif.priority = INT_MAX;
-	msm_drm_register_client(&mdata->msm_drm_notif);
-
 	/* Initialize fifo lists */
 	INIT_LIST_HEAD(&mdata->fifo_list[SYNC][READ]);
 	INIT_LIST_HEAD(&mdata->fifo_list[SYNC][WRITE]);
@@ -315,6 +311,7 @@ static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
 
 	/* Initialize data */
 	mdata->batched = 0;
+	mdata->starved = 0;
 	mdata->fifo_expire[SYNC][READ] = sync_read_expire;
 	mdata->fifo_expire[SYNC][WRITE] = sync_write_expire;
 	mdata->fifo_expire[ASYNC][READ] = async_read_expire;
@@ -322,6 +319,11 @@ static int maple_init_queue(struct request_queue *q, struct elevator_type *e)
 	mdata->fifo_batch = fifo_batch;
 	mdata->writes_starved = writes_starved;
 	mdata->sleep_latency_multiple = sleep_latency_multiple;
+	mdata->display_on = true;
+
+	mdata->msm_drm_notif.notifier_call = msm_drm_notifier_cb;
+	mdata->msm_drm_notif.priority = INT_MAX;
+	msm_drm_register_client(&mdata->msm_drm_notif);
 
 	spin_lock_irq(q->queue_lock);
 	q->elevator = eq;
