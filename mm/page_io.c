@@ -234,13 +234,14 @@ static bool swap_sched_async_compress(struct page *page)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
 
-	if (unlikely(!pgdat->kcompressd))
-		return false;
-
 	if (!current_is_kswapd())
 		return false;
 
 	if (!PageAnon(page))
+		return false;
+
+	/* Pairs with smp_store_release() in kswapd_run(). */
+	if (unlikely(!smp_load_acquire(&pgdat->kcompressd)))
 		return false;
 
 	if (kfifo_avail(pgdat->kcompress_fifo) >= sizeof(page) &&
@@ -310,15 +311,18 @@ int kcompressd(void *p)
 	 */
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 
-	while (!kthread_should_stop()) {
+	for (;;) {
 		wait_event_interruptible(pgdat->kcompressd_wait,
+				kthread_should_stop() ||
 				!kfifo_is_empty(pgdat->kcompress_fifo));
 
-		while (!kfifo_is_empty(pgdat->kcompress_fifo)) {
-			if (kfifo_out(pgdat->kcompress_fifo, &page, sizeof(page))) {
-				__swap_writepage(page, &wbc, end_swap_bio_write);
-			}
-		}
+		/* Drain queued writes on stop, after kswapd has exited. */
+		while (kfifo_out(pgdat->kcompress_fifo, &page, sizeof(page)) ==
+				sizeof(page))
+			__swap_writepage(page, &wbc, end_swap_bio_write);
+
+		if (kthread_should_stop())
+			break;
 	}
 	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
 
