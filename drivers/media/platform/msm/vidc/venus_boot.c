@@ -452,7 +452,8 @@ int venus_boot_init(struct msm_vidc_platform_resources *res,
 	venus_data->iommu_ctx_bank_dev = cb->dev;
 	if (!venus_data->iommu_ctx_bank_dev) {
 		dprintk(VIDC_ERR, "Invalid venus context bank device\n");
-		return -ENODEV;
+		rc = -ENODEV;
+		goto err_ioremap_fail;
 	}
 	venus_data->reg_base = ioremap_nocache(res->register_base,
 			(unsigned long)res->register_size);
@@ -474,15 +475,21 @@ int venus_boot_init(struct msm_vidc_platform_resources *res,
 	return rc;
 
 err_subsys_notif:
+	iounmap(venus_data->reg_base);
 err_ioremap_fail:
 	kfree(venus_data);
+	venus_data = NULL;
 	return rc;
 }
 
 void venus_boot_deinit(void)
 {
-	venus_data->resources = NULL;
+	if (!venus_data)
+		return;
+
 	subsys_notif_unregister_notifier(venus_data->venus_notif_hdle,
 			&venus_notifier);
+	iounmap(venus_data->reg_base);
 	kfree(venus_data);
+	venus_data = NULL;
 }
