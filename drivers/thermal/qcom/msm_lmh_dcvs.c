@@ -60,7 +60,7 @@
 
 #define LIMITS_FREQ_CAP             0x46434150
 
-#define LIMITS_TEMP_DEFAULT         95000
+#define LIMITS_TEMP_DEFAULT         75000
 #define LIMITS_TEMP_HIGH_THRESH_MAX 140000
 #define LIMITS_LOW_THRESHOLD_OFFSET 500
 #define LIMITS_POLLING_DELAY_MS     10
@@ -274,7 +274,8 @@ static int lmh_get_temp(void *data, int *val)
 	/*
 	 * LMH DCVSh hardware doesn't support temperature read.
 	 * return a default value for the thermal core to aggregate
-	 * the thresholds
+	 * the thresholds. Keep this synthetic reading inside the
+	 * default trip/hysteresis window so both bounds are selected.
 	 */
 	*val = LIMITS_TEMP_DEFAULT;
 
