@@ -1001,10 +1001,11 @@ static const struct file_operations rdbg_fops = {
 	.release = rdbg_release,
 };
 
-static int register_smp2p(char *node_name, struct gpio_info *gpio_info_ptr)
+static int register_smp2p(char *node_name, struct gpio_info *gpio_info_ptr,
+			  bool inbound)
 {
 	struct device_node *node;
-	int id, irq, ret = -EINVAL;
+	int id, irq = -1, ret = -EINVAL;
 
 	if (!gpio_info_ptr)
 		return -EINVAL;
@@ -1018,10 +1019,12 @@ static int register_smp2p(char *node_name, struct gpio_info *gpio_info_ptr)
 		ret = id;
 		goto out;
 	}
-	irq = gpio_to_irq(id);
-	if (irq < 0) {
-		ret = irq;
-		goto out;
+	if (inbound) {
+		irq = gpio_to_irq(id);
+		if (irq < 0) {
+			ret = irq;
+			goto out;
+		}
 	}
 	gpio_info_ptr->gpio_base_id = id;
 	gpio_info_ptr->irq_base_id = irq;
@@ -1099,7 +1102,7 @@ static int rdbg_probe(struct platform_device *pdev)
 		}
 
 		err = register_smp2p(node_name,
-				     &rdbgdevice->rdbg_data[minor].in);
+				     &rdbgdevice->rdbg_data[minor].in, true);
 		if (err) {
 			if (err == -EPROBE_DEFER)
 				goto device_bail;
@@ -1116,7 +1119,7 @@ static int rdbg_probe(struct platform_device *pdev)
 		}
 
 		err = register_smp2p(node_name,
-				     &rdbgdevice->rdbg_data[minor].out);
+				     &rdbgdevice->rdbg_data[minor].out, false);
 		if (err) {
 			if (err != -EPROBE_DEFER)
 				pr_err("No outgoing device tree entry found for %s",
