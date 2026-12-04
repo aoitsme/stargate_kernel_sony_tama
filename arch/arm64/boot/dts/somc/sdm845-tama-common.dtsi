@@ -343,7 +343,9 @@
 		};
 	};
 
-	/delete-node/ qcom,qbt1000;
+	qcom,qbt1000 {
+		status = "disabled";
+	};
 
 	fpc1145 {
 		status = "ok";
