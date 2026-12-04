@@ -410,4 +410,3 @@
 #include "somc-tama-touch.dtsi"
 #include "charger-tama-common.dtsi"
 #include "charger-tama-cdb.dtsi"
-#include "somc-tama-nfc_pn553.dtsi"
