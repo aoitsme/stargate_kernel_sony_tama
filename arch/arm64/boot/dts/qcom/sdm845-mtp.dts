@@ -16,6 +16,7 @@
 #include "sdm845.dtsi"
 #include "sdm845-sde-display.dtsi"
 #include "sdm845-mtp.dtsi"
+#include "sdm845-audio-overlay.dtsi"
 
 / {
 	model = "Qualcomm Technologies, Inc. MSM sdm845 v1 MTP";
