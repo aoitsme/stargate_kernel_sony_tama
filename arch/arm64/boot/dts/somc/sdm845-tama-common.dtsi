@@ -592,20 +592,20 @@
 		/* Reset Configuration */
 		qcom,power-on@800 {
 			qcom,s3-src = "resin";
-			qcom,pon_1 {
-				/delete-property/ qcom,support-reset;
-				/delete-property/ qcom,s1-timer;
-				/delete-property/ qcom,s2-timer;
-				/delete-property/ qcom,s2-type;
-			};
 			qcom,pon_2 {
 				linux,code = <115>;
 			};
+			/*
+			 * Overlays cannot delete base reset properties.
+			 * Replace this source to preserve bootloader settings.
+			 */
 			qcom,pon_3 {
-				/delete-property/ qcom,support-reset;
-				/delete-property/ qcom,s1-timer;
-				/delete-property/ qcom,s2-timer;
-				/delete-property/ qcom,s2-type;
+				status = "disabled";
+			};
+			qcom,pon_4 {
+				qcom,pon-type = <3>;
+				qcom,pull-up = <1>;
+				qcom,use-bark;
 			};
 		};
 	};
