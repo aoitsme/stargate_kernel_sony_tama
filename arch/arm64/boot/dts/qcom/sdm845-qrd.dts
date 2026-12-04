@@ -16,6 +16,7 @@
 #include "sdm845.dtsi"
 #include "sdm845-sde-display.dtsi"
 #include "sdm845-qrd.dtsi"
+#include "sdm845-qrd-audio-overlay.dtsi"
 
 / {
 	model = "Qualcomm Technologies, Inc. SDM845 QRD";
