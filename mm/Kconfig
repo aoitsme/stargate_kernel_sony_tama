@@ -754,27 +754,11 @@ config ANDROID_SIMPLE_LMK
 	  satisfied, as observed from direct reclaim and kswapd reclaim
 	  struggling to free up pages, via VM pressure notifications.
 
-if ANDROID_SIMPLE_LMK
-
-config ANDROID_SIMPLE_LMK_MINFREE
-	int "Minimum MiB of memory to free per reclaim"
-	range 8 512
-	default 128
-	help
-	  Simple LMK will try to free at least this much memory per reclaim.
-
-config ANDROID_SIMPLE_LMK_TIMEOUT_MSEC
-	int "Reclaim timeout in milliseconds"
-	range 50 1000
-	default 200
-	help
-	  Simple LMK tries to wait until all of the victims it kills have their
-	  memory freed; however, sometimes victims can take a while to die,
-	  which can block Simple LMK from killing more processes in time when
-	  needed. After the specified timeout elapses, Simple LMK will stop
-	  waiting and make itself available to kill more processes.
-
-endif
+	  With CONFIG_PROC_SYSCTL, /proc/sys/vm exposes the following controls:
+	  slmk_minfree: reclaim target in MiB (8-512, default 128).
+	  slmk_timeout_ms: reclaim timeout in milliseconds (50-1000, default 100).
+	  slmk_delay_ms: delay after successful reclaim (0-1000 ms, default 40).
+	  Zero disables the delay. Changes apply to subsequent reclaim rounds.
 
 config PROCESS_RECLAIM
 	bool "Enable process reclaim"

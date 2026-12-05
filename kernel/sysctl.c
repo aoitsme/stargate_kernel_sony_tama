@@ -59,6 +59,7 @@
 #include <linux/kprobes.h>
 #include <linux/pipe_fs_i.h>
 #include <linux/oom.h>
+#include <linux/simple_lmk.h>
 #include <linux/kmod.h>
 #include <linux/capability.h>
 #include <linux/binfmts.h>
@@ -130,6 +131,11 @@ static unsigned long one_ul = 1;
 static unsigned long long_max = LONG_MAX;
 static int one_hundred = 100;
 static int __maybe_unused one_thousand = 1000;
+#ifdef CONFIG_ANDROID_SIMPLE_LMK
+static int slmk_minfree_min = 8;
+static int slmk_minfree_max = 512;
+static int slmk_timeout_min = 50;
+#endif
 #ifdef CONFIG_SCHED_WALT
 static int two_million = 2000000;
 #endif
@@ -1457,6 +1463,35 @@ static struct ctl_table vm_table[] = {
 		.mode           = 0644,
 		.proc_handler   = proc_dointvec,
 	},
+#ifdef CONFIG_ANDROID_SIMPLE_LMK
+	{
+		.procname	= "slmk_minfree",
+		.data		= &slmk_minfree,
+		.maxlen		= sizeof(slmk_minfree),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &slmk_minfree_min,
+		.extra2		= &slmk_minfree_max,
+	},
+	{
+		.procname	= "slmk_timeout_ms",
+		.data		= &slmk_timeout_ms,
+		.maxlen		= sizeof(slmk_timeout_ms),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &slmk_timeout_min,
+		.extra2		= &one_thousand,
+	},
+	{
+		.procname	= "slmk_delay_ms",
+		.data		= &slmk_delay_ms,
+		.maxlen		= sizeof(slmk_delay_ms),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one_thousand,
+	},
+#endif
 	{
 		.procname	= "overcommit_ratio",
 		.data		= &sysctl_overcommit_ratio,
