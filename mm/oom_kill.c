@@ -1096,7 +1096,9 @@ void pagefault_out_of_memory(void)
 void add_to_oom_reaper(struct task_struct *p)
 	__releases(p->alloc_lock)
 {
-	if (!sysctl_reap_mem_on_sigkill)
+	/* Simple LMK uses its own reaper for victims. */
+	if (IS_ENABLED(CONFIG_ANDROID_SIMPLE_LMK) ||
+	    !sysctl_reap_mem_on_sigkill)
 		return;
 
 	p = find_lock_task_mm(p);
