@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt) "simple_lmk: " fmt
 
+#include <linux/delay.h>
 #include <linux/freezer.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
@@ -13,17 +14,20 @@
 #include <linux/oom.h>
 #include <linux/ratelimit.h>
 #include <linux/sched.h>
+#include <linux/simple_lmk.h>
 #include <linux/sort.h>
 #include <linux/vmpressure.h>
-
-/* The minimum number of pages to free per reclaim */
-#define MIN_FREE_PAGES (CONFIG_ANDROID_SIMPLE_LMK_MINFREE * SZ_1M / PAGE_SIZE)
 
 /* Kill up to this many victims per reclaim */
 #define MAX_VICTIMS 1024
 
-/* Timeout in jiffies for each reclaim */
-#define RECLAIM_EXPIRES msecs_to_jiffies(CONFIG_ANDROID_SIMPLE_LMK_TIMEOUT_MSEC)
+/* Reclaim target in MiB and timing values in milliseconds. */
+int slmk_minfree = 128;
+int slmk_timeout_ms = 200;
+int slmk_delay_ms = 60;
+
+/* Minimum VM pressure level that triggers reclaim. */
+int slmk_pressure_level = 100;
 
 struct victim_info {
 	struct task_struct *tsk;
@@ -70,7 +74,7 @@ static unsigned long get_total_mm_pages(struct mm_struct *mm)
 	return pages;
 }
 
-static unsigned long find_victims(int *vindex)
+static unsigned long find_victims(int *vindex, unsigned long min_free_pages)
 {
 	short i, min_adj = SHRT_MAX, max_adj = 0;
 	unsigned long pages_found = 0;
@@ -152,7 +156,7 @@ static unsigned long find_victims(int *vindex)
 		     sizeof(*victims), victim_cmp, victim_swap);
 
 		/* Stop when we are out of space or have enough pages found */
-		if (*vindex == MAX_VICTIMS || pages_found >= MIN_FREE_PAGES) {
+		if (*vindex == MAX_VICTIMS || pages_found >= min_free_pages) {
 			/* Zero out any remaining buckets we didn't touch */
 			if (i > min_adj)
 				memset(&task_bucket[min_adj], 0,
@@ -165,7 +169,7 @@ static unsigned long find_victims(int *vindex)
 	return pages_found;
 }
 
-static int process_victims(int vlen)
+static int process_victims(int vlen, unsigned long min_free_pages)
 {
 	unsigned long pages_found = 0;
 	int i, nr_to_kill = 0;
@@ -179,7 +183,7 @@ static int process_victims(int vlen)
 		struct task_struct *vtsk = victim->tsk;
 
 		/* The victim's mm lock is taken in find_victims; release it */
-		if (pages_found >= MIN_FREE_PAGES) {
+		if (pages_found >= min_free_pages) {
 			task_unlock(vtsk);
 		} else {
 			pages_found += victim->size;
@@ -201,6 +205,12 @@ static void set_task_rt_prio(struct task_struct *tsk, int priority)
 
 static void scan_and_kill(void)
 {
+	/* Keep each round consistent if userspace changes the parameters. */
+	unsigned long min_free_pages =
+		(unsigned long)READ_ONCE(slmk_minfree) * SZ_1M / PAGE_SIZE;
+	unsigned long reclaim_expires =
+		msecs_to_jiffies(READ_ONCE(slmk_timeout_ms));
+	unsigned int delay = READ_ONCE(slmk_delay_ms);
 	int i, nr_to_kill, nr_found = 0;
 	unsigned long pages_found;
 
@@ -213,16 +223,16 @@ static void scan_and_kill(void)
 	write_unlock(&mm_free_lock);
 
 	/* Populate the victims array with tasks sorted by adj and then size */
-	pages_found = find_victims(&nr_found);
+	pages_found = find_victims(&nr_found, min_free_pages);
 	if (unlikely(!nr_found)) {
 		pr_err_ratelimited("No processes available to kill!\n");
 		return;
 	}
 
 	/* Minimize the number of victims if we found more pages than needed */
-	if (pages_found > MIN_FREE_PAGES) {
+	if (pages_found > min_free_pages) {
 		/* First round of processing to weed out unneeded victims */
-		nr_to_kill = process_victims(nr_found);
+		nr_to_kill = process_victims(nr_found, min_free_pages);
 
 		/*
 		 * Try to kill as few of the chosen victims as possible by
@@ -234,7 +244,7 @@ static void scan_and_kill(void)
 		     victim_swap);
 
 		/* Second round of processing to finally select the victims */
-		nr_to_kill = process_victims(nr_to_kill);
+		nr_to_kill = process_victims(nr_to_kill, min_free_pages);
 	} else {
 		/* Too few pages found, so all the victims need to be killed */
 		nr_to_kill = nr_found;
@@ -309,8 +319,10 @@ static void scan_and_kill(void)
 		wake_up(&reaper_waitq);
 
 	/* Wait until all the victims die or until the timeout is reached */
-	if (!wait_for_completion_timeout(&reclaim_done, RECLAIM_EXPIRES))
+	if (!wait_for_completion_timeout(&reclaim_done, reclaim_expires))
 		pr_info("Timeout hit waiting for victims to die, proceeding\n");
+	else
+		msleep(delay);
 
 	/* Clean up for future reclaims but let the reaper thread keep going */
 	write_lock(&mm_free_lock);
@@ -463,7 +475,7 @@ void simple_lmk_mm_freed(struct mm_struct *mm)
 static int simple_lmk_vmpressure_cb(struct notifier_block *nb,
 				    unsigned long pressure, void *data)
 {
-	if (pressure == 100) {
+	if (pressure >= (unsigned long)READ_ONCE(slmk_pressure_level)) {
 		atomic_set(&needs_reclaim, 1);
 		smp_mb__after_atomic();
 		if (waitqueue_active(&oom_waitq))
