@@ -1088,7 +1088,7 @@ static struct cluster_data *find_cluster_by_first_cpu(unsigned int first_cpu)
 	return NULL;
 }
 
-static int cluster_init(const struct cpumask *mask)
+static int __maybe_unused cluster_init(const struct cpumask *mask)
 {
 	struct device *dev;
 	unsigned int first_cpu = cpumask_first(mask);
@@ -1166,8 +1166,10 @@ static int cluster_init(const struct cpumask *mask)
 
 static int __init core_ctl_init(void)
 {
+#ifdef CONFIG_SCHED_WALT
 	unsigned int cpu;
 	struct cpumask cpus = *cpu_possible_mask;
+#endif
 
 	if (should_skip(cpu_possible_mask))
 		return 0;
