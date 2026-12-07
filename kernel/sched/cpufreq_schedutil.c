@@ -108,7 +108,11 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 {
 	s64 delta_ns;
 
- 	delta_ns = time - sg_policy->last_freq_update_time;
+	/* Limits changes and DL bandwidth increases must force an update. */
+	if (sg_policy->next_freq == UINT_MAX)
+		return false;
+
+	delta_ns = time - sg_policy->last_freq_update_time;
 
 	if (next_freq > sg_policy->next_freq &&
 	    delta_ns < sg_policy->up_rate_delay_ns)
@@ -216,6 +220,10 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	util = cpu_util_cfs(rq);
 	util += cpu_util_rt(rq);
 
+#ifdef CONFIG_UCLAMP_TASK
+	util = uclamp_util_with(rq, util, NULL);
+#endif
+
 	/*
 	 * Interrupt time is not seen by RQS utilization so we can compare
 	 * them with the CPU capacity
@@ -246,10 +254,6 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 
 	/* Add DL bandwidth requirement */
 	util += sg_cpu->bw_dl;
-	
-#ifdef CONFIG_UCLAMP_TASK
-	util = uclamp_util_with(rq, util, NULL);
-#endif
 
 	return min(max, util);
 }
@@ -306,7 +310,8 @@ static inline bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu) { return false; }
  * Make sugov_should_update_freq() ignore the rate limit when DL
  * has increased the utilization.
  */
-static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu, struct sugov_policy *sg_policy)
+static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu,
+				       struct sugov_policy *sg_policy)
 {
 	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
 		sg_policy->need_freq_update = true;
@@ -417,13 +422,12 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 
 	raw_spin_lock(&sg_policy->update_lock);
 
+	ignore_dl_rate_limit(sg_cpu, sg_policy);
 	sugov_get_util(sg_cpu);
 	sg_cpu->flags = flags;
 
 	sugov_set_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
-
-	ignore_dl_rate_limit(sg_cpu, sg_policy);
 
 	if (sugov_should_update_freq(sg_policy, time)) {
 		if (flags & SCHED_CPUFREQ_RT) {
@@ -730,6 +734,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 {
 	struct sugov_policy *sg_policy;
 	struct sugov_tunables *tunables;
+	unsigned int lat;
 	int ret = 0;
 
 	/* State should be equivalent to EXIT */
@@ -768,9 +773,11 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto stop_kthread;
 	}
 
-	tunables->up_rate_limit_us = cpufreq_policy_transition_delay_us(policy);
-	tunables->down_rate_limit_us =
-		cpufreq_policy_transition_delay_us(policy);
+	tunables->up_rate_limit_us = LATENCY_MULTIPLIER;
+	lat = policy->cpuinfo.transition_latency / NSEC_PER_USEC;
+	if (lat)
+		tunables->up_rate_limit_us *= lat;
+	tunables->down_rate_limit_us = tunables->up_rate_limit_us;
 
 	tunables->iowait_boost_enable = false;
 
