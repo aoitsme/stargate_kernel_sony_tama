@@ -1169,6 +1169,16 @@ config SCHED_CASS
 	  their lowest P-state necessary to satisfy the overall load at any
 	  given moment.
 
+config SCHED_BORE
+	bool "Burst-Oriented Response Enhancer"
+	default y
+	help
+	  Track the CPU time fair-scheduled tasks consume between sleeping or
+	  yielding, then adjust their CFS weight to favor tasks with shorter
+	  bursts. This can improve responsiveness under background CPU load.
+
+	  If unsure, say Y here.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS
