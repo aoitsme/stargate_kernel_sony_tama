@@ -3062,6 +3062,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.prev_sum_exec_runtime	= 0;
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
+	p->se.vlag			= 0;
+	p->se.deadline			= 0;
+	p->se.min_deadline		= 0;
 	p->last_sleep_ts		= 0;
 	p->last_cpu_selected_ts		= 0;
 

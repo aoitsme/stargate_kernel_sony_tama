@@ -5,6 +5,11 @@
  */
 SCHED_FEAT(GENTLE_FAIR_SLEEPERS, true)
 
+/* Preserve virtual lag and select by eligible virtual deadline. */
+SCHED_FEAT(PLACE_LAG, true)
+SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
+SCHED_FEAT(EEVDF, true)
+
 /*
  * Place new tasks ahead so that they do not starve already running
  * tasks
