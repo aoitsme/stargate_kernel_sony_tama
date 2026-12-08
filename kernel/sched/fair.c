@@ -168,7 +168,6 @@ unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000UL;
 const_debug unsigned int sysctl_sched_migration_cost = 500000UL;
 
 #ifdef CONFIG_SCHED_BORE
-unsigned int __read_mostly sched_bore = 1;
 unsigned int __read_mostly sched_burst_smoothness_long = 1;
 unsigned int __read_mostly sched_burst_smoothness_short = 0;
 unsigned int __read_mostly sched_burst_fork_atavistic = 2;
