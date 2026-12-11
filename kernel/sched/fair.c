@@ -9716,7 +9716,8 @@ static inline void update_cpu_stats_if_tickless(struct rq *rq)
 		raw_spin_lock(&rq->lock);
 		update_rq_clock(rq);
 		cpu_load_update_idle(rq);
-		update_cfs_rq_load_avg(cfs_rq_clock_pelt(&rq->cfs), &rq->cfs);
+		if (update_cfs_rq_load_avg(cfs_rq_clock_pelt(&rq->cfs), &rq->cfs))
+			cfs_rq_util_change(&rq->cfs);
 		raw_spin_unlock(&rq->lock);
 	}
 }
