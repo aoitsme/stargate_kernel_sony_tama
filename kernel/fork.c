@@ -88,10 +88,6 @@
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
 
-#ifdef CONFIG_SCHED_BORE
-#include <linux/sched/bore.h>
-#endif
-
 #include <trace/events/sched.h>
 
 #define CREATE_TRACE_POINTS
@@ -1944,10 +1940,6 @@ static __latent_entropy struct task_struct *copy_process(
 	 * visible to the system.
 	 */
 
-#ifdef CONFIG_SCHED_BORE
-	if (likely(p->pid))
-		task_fork_bore(p, current, clone_flags, ktime_get_ns());
-#endif
 	p->start_time = ktime_get_ns();
 	p->real_start_time = ktime_get_boot_ns();
 
@@ -2013,11 +2005,7 @@ static __latent_entropy struct task_struct *copy_process(
 			}
 
 			p->signal->tty = tty_kref_get(current->signal->tty);
-#ifdef CONFIG_SCHED_BORE
-			list_add_tail_rcu(&p->sibling, &p->real_parent->children);
-#else
 			list_add_tail(&p->sibling, &p->real_parent->children);
-#endif
 			list_add_tail_rcu(&p->tasks, &init_task.tasks);
 			attach_pid(p, PIDTYPE_TGID);
 			attach_pid(p, PIDTYPE_PGID);

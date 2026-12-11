@@ -4,6 +4,7 @@
  */
 #include <linux/cpuset.h>
 #include <linux/sched/bore.h>
+#include <linux/sysctl.h>
 #include "sched.h"
 
 DEFINE_STATIC_KEY_TRUE(sched_bore_key);
@@ -31,7 +32,8 @@ DEFINE_STATIC_KEY_TRUE(sched_burst_inherit_key);
 DEFINE_STATIC_KEY_TRUE(sched_burst_ancestor_key);
 DEFINE_STATIC_KEY_TRUE(sched_burst_protect_slice_cond_key);
 DEFINE_STATIC_KEY_FALSE(sched_burst_protect_slice_prefer_key);
-DEFINE_STATIC_KEY_FALSE(sched_credit_key);
+/* The default credit cap is nonzero; avoid early-boot text patching. */
+DEFINE_STATIC_KEY_TRUE(sched_credit_key);
 
 static inline u32 log2p1_u64_u32fp(u64 v, u8 fp)
 {
@@ -98,18 +100,9 @@ static inline u32 binary_smooth(u32 new, u32 old)
 
 static void reweight_task_by_prio(struct task_struct *p, int prio)
 {
-	struct sched_entity *se = &p->se;
-
 	if (idle_policy(p->policy))
 		return;
-	if (se->on_rq) {
-		p->bore.stop_update = true;
-		reweight_task(p, prio);
-		p->bore.stop_update = false;
-	} else {
-		se->load.weight = scale_load(sched_prio_to_weight[prio]);
-	}
-	se->load.inv_weight = sched_prio_to_wmult[prio];
+	reweight_task(p, prio);
 }
 
 u8 effective_prio_bore(struct task_struct *p)
@@ -167,6 +160,7 @@ void restart_burst_rescale_deadline_bore(struct task_struct *p)
 	struct sched_entity *se = &p->se;
 	s64 vscaled, vremain = se->deadline - se->vruntime;
 	u8 old_prio = effective_prio_bore(p), new_prio;
+	bool protected = se->on_rq && se->vlag == se->deadline;
 
 	restart_burst_bore(p);
 	new_prio = effective_prio_bore(p);
@@ -175,6 +169,8 @@ void restart_burst_rescale_deadline_bore(struct task_struct *p)
 		if (unlikely(vremain < 0))
 			vscaled = -vscaled;
 		se->deadline = se->vruntime + vscaled;
+		if (protected)
+			se->vlag = se->deadline;
 	}
 }
 
@@ -184,7 +180,7 @@ static inline bool task_is_bore_eligible(struct task_struct *p)
 }
 
 #define for_each_child_task(p, t) \
-	list_for_each_entry_rcu(t, &(p)->children, sibling)
+	list_for_each_entry(t, &(p)->children, sibling)
 
 static inline u32 count_children_upto2(struct task_struct *p)
 {
@@ -209,7 +205,7 @@ static void update_burst_cache(struct bore_bc *bc, struct task_struct *p,
 	u32 average = count == 1 ? total :
 		(u32)(((u64)total * bore_reciprocal_lut[count]) >> 32);
 	struct bore_bc new_bc = {
-		.penalty = max(average, p->bore.penalty),
+		.penalty = max_t(u32, average, p->bore.penalty),
 		.timestamp = now >> BORE_BC_TIMESTAMP_SHIFT,
 	};
 
@@ -222,7 +218,7 @@ static u32 inherit_from_parent(struct task_struct *parent,
 	struct bore_bc bc_val, *bc;
 
 	if (clone_flags & CLONE_PARENT)
-		parent = rcu_dereference(parent->real_parent);
+		parent = parent->real_parent;
 	bc = &parent->bore.subtree;
 	if (burst_cache_expired(bc, now)) {
 		struct task_struct *child;
@@ -235,7 +231,7 @@ static u32 inherit_from_parent(struct task_struct *parent,
 			if (!task_is_bore_eligible(child))
 				continue;
 			count++;
-			total += child->bore.penalty;
+			total += READ_ONCE(child->bore.penalty);
 		}
 		update_burst_cache(bc, parent, count, total, now);
 	}
@@ -251,10 +247,10 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 	u32 sole_child_count = 0;
 
 	if (clone_flags & CLONE_PARENT) {
-		ancestor = rcu_dereference(ancestor->real_parent);
+		ancestor = ancestor->real_parent;
 		sole_child_count = 1;
 	}
-	while ((next = rcu_dereference(ancestor->real_parent)) != ancestor &&
+	while ((next = ancestor->real_parent) != ancestor &&
 	       count_children_upto2(ancestor) <= sole_child_count) {
 		ancestor = next;
 		sole_child_count = 1;
@@ -272,7 +268,7 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 				break;
 			while (count_children_upto2(descendant) == 1) {
 				struct task_struct *next_descendant =
-					list_first_or_null_rcu(&descendant->children,
+					list_first_entry_or_null(&descendant->children,
 						struct task_struct, sibling);
 
 				if (!next_descendant)
@@ -282,7 +278,7 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 			if (!task_is_bore_eligible(descendant))
 				continue;
 			count++;
-			total += descendant->bore.penalty;
+			total += READ_ONCE(descendant->bore.penalty);
 		}
 		update_burst_cache(bc, ancestor, count, total, now);
 	}
@@ -307,7 +303,7 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now)
 			if (!task_is_bore_eligible(sibling))
 				continue;
 			count++;
-			total += sibling->bore.penalty;
+			total += READ_ONCE(sibling->bore.penalty);
 		}
 		update_burst_cache(bc, leader, count, total, now);
 	}
@@ -323,7 +319,8 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 
 	if (!static_branch_likely(&sched_bore_key) || !task_is_bore_eligible(p))
 		return;
-	rcu_read_lock();
+	/* exec and reparenting still use ordinary list operations in 4.9. */
+	read_lock(&tasklist_lock);
 	if (clone_flags & CLONE_THREAD)
 		inherited_penalty = inherit_from_thread_group(parent, now);
 	else if (static_branch_likely(&sched_burst_inherit_key))
@@ -332,14 +329,10 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 			inherit_from_parent(parent, clone_flags, now);
 	else
 		inherited_penalty = 0;
-	if (ctx->prev_penalty < inherited_penalty)
-		ctx->prev_penalty = inherited_penalty;
-	ctx->curr_penalty = 0;
-	ctx->burst_time = 0;
-	ctx->stop_update = false;
-	ctx->futex_waiting = false;
-	update_penalty(p);
-	rcu_read_unlock();
+	ctx->prev_penalty = max_t(u32, READ_ONCE(parent->bore.prev_penalty),
+				  inherited_penalty);
+	ctx->penalty = p->flags & PF_KTHREAD ? 0 : ctx->prev_penalty;
+	read_unlock(&tasklist_lock);
 }
 
 void reset_task_bore(struct task_struct *p)
@@ -347,6 +340,7 @@ void reset_task_bore(struct task_struct *p)
 	memset(&p->bore, 0, sizeof(p->bore));
 }
 
+#ifdef CONFIG_SYSCTL
 static void update_inherit_type(void)
 {
 	switch (sched_burst_inherit_type) {
@@ -363,6 +357,7 @@ static void update_inherit_type(void)
 		break;
 	}
 }
+#endif
 
 void __init sched_init_bore(void)
 {
@@ -373,87 +368,106 @@ void __init sched_init_bore(void)
 	for (i = 1; i <= BURST_CACHE_SAMPLE_LIMIT; i++)
 		bore_reciprocal_lut[i] = (u32)div64_u64(0xffffffffULL + i, i);
 	reset_task_bore(&init_task);
-	update_inherit_type();
-	if (sched_credit_cap_us)
-		static_branch_enable(&sched_credit_key);
-}
-
-static void readjust_all_task_weights(void)
-{
-	struct task_struct *task;
-	struct rq *rq;
-	struct rq_flags rf;
-
-	write_lock_irq(&tasklist_lock);
-	for_each_process(task) {
-		if (!task_is_bore_eligible(task))
-			continue;
-		rq = task_rq_lock(task, &rf);
-		update_rq_clock(rq);
-		reweight_task_by_prio(task, effective_prio_bore(task));
-		task_rq_unlock(rq, task, &rf);
-	}
-	write_unlock_irq(&tasklist_lock);
-}
-
-static int sched_bore_update_handler(const struct ctl_table *table,
-		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-
-	if (ret || !write)
-		return ret;
-	if (sched_bore)
-		static_branch_enable(&sched_bore_key);
-	else
-		static_branch_disable(&sched_bore_key);
-	readjust_all_task_weights();
-	return 0;
-}
-
-static int sched_burst_inherit_type_update_handler(const struct ctl_table *table,
-		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-
-	if (!ret && write)
-		update_inherit_type();
-	return ret;
-}
-
-static int sched_burst_protect_slice_lv_update_handler(const struct ctl_table *table,
-		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-
-	if (ret || !write)
-		return ret;
-	if (sched_burst_protect_slice_lv == 1 || sched_burst_protect_slice_lv == 2)
-		static_branch_enable(&sched_burst_protect_slice_cond_key);
-	else
-		static_branch_disable(&sched_burst_protect_slice_cond_key);
-	if (sched_burst_protect_slice_lv >= 2)
-		static_branch_enable(&sched_burst_protect_slice_prefer_key);
-	else
-		static_branch_disable(&sched_burst_protect_slice_prefer_key);
-	return 0;
-}
-
-static int sched_credit_cap_us_update_handler(const struct ctl_table *table,
-		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
-
-	if (ret || !write)
-		return ret;
-	if (sched_credit_cap_us)
-		static_branch_enable(&sched_credit_key);
-	else
-		static_branch_disable(&sched_credit_key);
-	return 0;
 }
 
 #ifdef CONFIG_SYSCTL
+static void readjust_all_task_weights(void)
+{
+	struct task_struct *group, *task;
+	struct rq *rq;
+	struct rq_flags rf;
+
+	read_lock(&tasklist_lock);
+	for_each_process_thread(group, task) {
+		rq = task_rq_lock(task, &rf);
+		/* New tasks refresh their initial weight before PELT attachment. */
+		if (task_is_bore_eligible(task) && task->state != TASK_NEW) {
+			update_rq_clock(rq);
+			reweight_task_by_prio(task, effective_prio_bore(task));
+		}
+		task_rq_unlock(rq, task, &rf);
+	}
+	read_unlock(&tasklist_lock);
+}
+
+static int zero, one = 1, two = 2, three = 3;
+static DEFINE_MUTEX(bore_sysctl_mutex);
+
+/* The 4.9 integer handler operates on int-sized storage, never on u8. */
+static int bore_proc_u8(struct ctl_table *table,
+		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int value = READ_ONCE(*(u8 *)table->data);
+	struct ctl_table tmp = *table;
+	int ret;
+
+	tmp.data = &value;
+	tmp.maxlen = sizeof(value);
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (!ret && write)
+		WRITE_ONCE(*(u8 *)table->data, value);
+	return ret;
+}
+
+static int bore_proc_uint(struct ctl_table *table,
+		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	unsigned int value = READ_ONCE(*(unsigned int *)table->data);
+	struct ctl_table tmp = *table;
+	int ret;
+
+	tmp.data = &value;
+	ret = proc_douintvec(&tmp, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if ((table->extra1 && value < *(unsigned int *)table->extra1) ||
+		    (table->extra2 && value > *(unsigned int *)table->extra2))
+			return -EINVAL;
+		WRITE_ONCE(*(unsigned int *)table->data, value);
+	}
+	return ret;
+}
+
+static int sched_bore_update_handler(struct ctl_table *table,
+		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret;
+
+	mutex_lock(&bore_sysctl_mutex);
+	if (table->maxlen == sizeof(u8))
+		ret = bore_proc_u8(table, write, buffer, lenp, ppos);
+	else
+		ret = bore_proc_uint(table, write, buffer, lenp, ppos);
+	if (ret || !write)
+		goto out;
+	if (table->data == &sched_bore) {
+		if (sched_bore)
+			static_branch_enable(&sched_bore_key);
+		else
+			static_branch_disable(&sched_bore_key);
+		readjust_all_task_weights();
+	} else if (table->data == &sched_burst_inherit_type) {
+		update_inherit_type();
+	} else if (table->data == &sched_burst_protect_slice_lv) {
+		if (sched_burst_protect_slice_lv == 1 ||
+		    sched_burst_protect_slice_lv == 2)
+			static_branch_enable(&sched_burst_protect_slice_cond_key);
+		else
+			static_branch_disable(&sched_burst_protect_slice_cond_key);
+		if (sched_burst_protect_slice_lv >= 2)
+			static_branch_enable(&sched_burst_protect_slice_prefer_key);
+		else
+			static_branch_disable(&sched_burst_protect_slice_prefer_key);
+	} else if (table->data == &sched_credit_cap_us) {
+		if (sched_credit_cap_us)
+			static_branch_enable(&sched_credit_key);
+		else
+			static_branch_disable(&sched_credit_key);
+	}
+out:
+	mutex_unlock(&bore_sysctl_mutex);
+	return ret;
+}
+
 static struct ctl_table sched_bore_sysctls[] = {
 	{
 		.procname = "sched_bore",
@@ -461,39 +475,39 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.maxlen = sizeof(u8),
 		.mode = 0644,
 		.proc_handler = sched_bore_update_handler,
-		.extra1 = SYSCTL_ZERO,
-		.extra2 = SYSCTL_ONE,
+		.extra1 = &zero,
+		.extra2 = &one,
 	}, {
 		.procname = "sched_burst_inherit_type",
 		.data = &sched_burst_inherit_type,
 		.maxlen = sizeof(u8),
 		.mode = 0644,
-		.proc_handler = sched_burst_inherit_type_update_handler,
-		.extra1 = SYSCTL_ZERO,
-		.extra2 = SYSCTL_TWO,
+		.proc_handler = sched_bore_update_handler,
+		.extra1 = &zero,
+		.extra2 = &two,
 	}, {
 		.procname = "sched_burst_smoothness",
 		.data = &sched_burst_smoothness,
 		.maxlen = sizeof(u8),
 		.mode = 0644,
-		.proc_handler = proc_dou8vec_minmax,
-		.extra1 = SYSCTL_ZERO,
-		.extra2 = SYSCTL_THREE,
+		.proc_handler = bore_proc_u8,
+		.extra1 = &zero,
+		.extra2 = &three,
 	}, {
 		.procname = "sched_burst_penalty_offset",
 		.data = &sched_burst_penalty_offset,
 		.maxlen = sizeof(u8),
 		.mode = 0644,
-		.proc_handler = proc_dou8vec_minmax,
-		.extra1 = SYSCTL_ZERO,
+		.proc_handler = bore_proc_u8,
+		.extra1 = &zero,
 		.extra2 = &maxval_6_bits,
 	}, {
 		.procname = "sched_burst_penalty_scale",
 		.data = &sched_burst_penalty_scale,
 		.maxlen = sizeof(uint),
 		.mode = 0644,
-		.proc_handler = proc_douintvec_minmax,
-		.extra1 = SYSCTL_ZERO,
+		.proc_handler = bore_proc_uint,
+		.extra1 = &zero,
 		.extra2 = &maxval_12_bits,
 	}, {
 		.procname = "sched_burst_cache_lifetime",
@@ -506,24 +520,23 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.data = &sched_burst_protect_slice_lv,
 		.maxlen = sizeof(u8),
 		.mode = 0644,
-		.proc_handler = sched_burst_protect_slice_lv_update_handler,
-		.extra1 = SYSCTL_ZERO,
-		.extra2 = SYSCTL_THREE,
+		.proc_handler = sched_bore_update_handler,
+		.extra1 = &zero,
+		.extra2 = &three,
 	}, {
 		.procname = "sched_credit_cap_us",
 		.data = &sched_credit_cap_us,
 		.maxlen = sizeof(uint),
 		.mode = 0644,
-		.proc_handler = sched_credit_cap_us_update_handler,
-		.extra1 = SYSCTL_ZERO,
+		.proc_handler = sched_bore_update_handler,
+		.extra1 = &zero,
 		.extra2 = &maxval_1_million,
-	},
+	}, {}
 };
 
 static int __init sched_bore_sysctl_init(void)
 {
-	register_sysctl_init("kernel", sched_bore_sysctls);
-	return 0;
+	return register_sysctl("kernel", sched_bore_sysctls) ? 0 : -ENOMEM;
 }
 late_initcall(sched_bore_sysctl_init);
 #endif /* CONFIG_SYSCTL */

@@ -18,7 +18,7 @@ extern u8 __read_mostly sched_burst_protect_slice_lv;
 extern uint __read_mostly sched_credit_cap_us;
 
 DECLARE_STATIC_KEY_TRUE(sched_bore_key);
-DECLARE_STATIC_KEY_FALSE(sched_credit_key);
+DECLARE_STATIC_KEY_TRUE(sched_credit_key);
 DECLARE_STATIC_KEY_TRUE(sched_burst_protect_slice_cond_key);
 DECLARE_STATIC_KEY_FALSE(sched_burst_protect_slice_prefer_key);
 

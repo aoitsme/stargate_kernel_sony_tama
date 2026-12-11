@@ -185,8 +185,55 @@ static const struct file_operations sched_feat_fops = {
 	.release	= single_release,
 };
 
+#ifdef CONFIG_SCHED_BORE
+static ssize_t sched_min_base_slice_write(struct file *filp,
+		const char __user *ubuf, size_t cnt, loff_t *ppos)
+{
+	char buf[16];
+	unsigned int value;
+
+	if (!cnt || cnt >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, cnt))
+		return -EFAULT;
+	buf[cnt] = '\0';
+	if (kstrtouint(buf, 10, &value) || value > NSEC_PER_SEC)
+		return -EINVAL;
+	WRITE_ONCE(sysctl_sched_min_base_slice, value);
+	sched_update_min_base_slice();
+	*ppos += cnt;
+	return cnt;
+}
+
+static int sched_min_base_slice_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%u\n", sysctl_sched_min_base_slice);
+	return 0;
+}
+
+static int sched_min_base_slice_open(struct inode *inode, struct file *filp)
+{
+	return single_open(filp, sched_min_base_slice_show, NULL);
+}
+
+static const struct file_operations sched_min_base_slice_fops = {
+	.open = sched_min_base_slice_open,
+	.write = sched_min_base_slice_write,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#endif
+
 static __init int sched_init_debug(void)
 {
+#ifdef CONFIG_SCHED_BORE
+	struct dentry *sched = debugfs_create_dir("sched", NULL);
+
+	debugfs_create_file("min_base_slice_ns", 0644, sched, NULL,
+			    &sched_min_base_slice_fops);
+	debugfs_create_u32("base_slice_ns", 0444, sched, &sysctl_sched_base_slice);
+#endif
 	debugfs_create_file("sched_features", 0644, NULL, NULL,
 			&sched_feat_fops);
 

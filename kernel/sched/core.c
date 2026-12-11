@@ -3062,6 +3062,10 @@ void __dl_clear_params(struct task_struct *p)
  */
 static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
+#ifdef CONFIG_SCHED_BORE
+	reset_task_bore(p);
+#endif
+
 	p->on_rq			= 0;
 
 	p->se.on_rq			= 0;
@@ -3292,6 +3296,11 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 		p->sched_class = &fair_sched_class;
 	}
 
+#ifdef CONFIG_SCHED_BORE
+	/* Inherit before initializing PELT and placing the child in EEVDF. */
+	task_fork_bore(p, current, clone_flags, ktime_get_ns());
+	set_load_weight(p, false);
+#endif
 	init_entity_runnable_average(&p->se);
 
 	/*
@@ -3472,6 +3481,12 @@ void wake_up_new_task(struct task_struct *p)
 	__set_task_cpu(p, select_task_rq(p, task_cpu(p), SD_BALANCE_FORK, 0));
 #endif
 	rq = __task_rq_lock(p, &rf);
+
+#ifdef CONFIG_SCHED_BORE
+	/* A runtime BORE toggle can race with an unpublished fork. */
+	set_load_weight(p, false);
+	init_entity_runnable_average(&p->se);
+#endif
 	post_init_entity_util_avg(&p->se);
 
 	mark_task_starting(p);

@@ -85,7 +85,7 @@ unsigned int sysctl_sched_use_walt_task_util = 1;
 #endif
 /*
  * The initial- and re-scaling of tunables is configurable
- * (default SCHED_TUNABLESCALING_LOG = *(1+ilog(ncpus))
+ * (BORE defaults to NONE; EEVDF defaults to LOG = *(1+ilog(ncpus)))
  *
  * Options are:
  * SCHED_TUNABLESCALING_NONE - unscaled, always *1
@@ -101,6 +101,7 @@ enum sched_tunable_scaling sysctl_sched_tunable_scaling
 
 /*
  * Minimal preemption granularity for CPU-bound tasks:
+ * BORE rounds min_base_slice up to a whole number of timer ticks.
  * (default: 3 msec * (1 + ilog(ncpus)), units: nanoseconds)
  */
 #ifdef CONFIG_SCHED_BORE
@@ -885,7 +886,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
 	 * Once selected, run a task until it either becomes non-eligible or
 	 * until it gets a new slice. See the HACK in set_next_entity().
 	 */
-	if (sched_feat(RUN_TO_PARITY) && curr && curr->vlag == curr->deadline) {
+	if (sched_feat(RUN_TO_PARITY) && curr && curr->vlag == curr->deadline &&
+	    (s64)(curr->deadline - curr->vruntime) > 0) {
 #ifdef CONFIG_SCHED_BORE
 		if (static_branch_likely(&sched_bore_key)) {
 			if ((static_branch_likely(&sched_burst_protect_slice_cond_key) ||
@@ -970,6 +972,16 @@ int sched_proc_update_handler(struct ctl_table *table, int write,
 #undef WRT_SYSCTL
 
 	return 0;
+}
+#else
+int sched_proc_update_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (!ret && write)
+		sched_update_min_base_slice();
+	return ret;
 }
 #endif
 #endif
@@ -3145,11 +3157,18 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			    unsigned long weight, unsigned long runnable)
 {
 	bool curr = cfs_rq->curr == se;
+	bool protected = false;
+#ifdef CONFIG_SMP
+	bool attached = se->avg.last_update_time;
+#else
+	bool attached = false;
+#endif
 	u64 avruntime;
 
 	if (se->on_rq) {
 		/* commit outstanding execution time */
 		update_curr(cfs_rq);
+		protected = curr && se->vlag == se->deadline;
 		avruntime = avg_vruntime(cfs_rq);
 		if (!curr)
 			__dequeue_entity(cfs_rq, se);
@@ -3158,12 +3177,16 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			update_load_sub(&rq_of(cfs_rq)->load, se->load.weight);
 		dequeue_runnable_load_avg(cfs_rq, se);
 	}
-	dequeue_load_avg(cfs_rq, se);
+	if (attached)
+		dequeue_load_avg(cfs_rq, se);
 
 	se->runnable_weight = runnable;
 
 	if (se->on_rq) {
 		reweight_eevdf(se, avruntime, weight);
+		/* vlag stores the selected deadline while the entity runs. */
+		if (protected)
+			se->vlag = se->deadline;
 	} else {
 		/*
 		 * Because we keep se->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
@@ -3184,7 +3207,8 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	} while (0);
 #endif
 
-	enqueue_load_avg(cfs_rq, se);
+	if (attached)
+		enqueue_load_avg(cfs_rq, se);
 	if (se->on_rq) {
 		update_load_add(&cfs_rq->load, se->load.weight);
 		if (!parent_entity(se))
@@ -3209,10 +3233,25 @@ void reweight_task(struct task_struct *p, int prio)
 	struct sched_entity *se = &p->se;
 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
 	struct load_weight *load = &se->load;
-	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
+	unsigned long weight;
+#ifdef CONFIG_SCHED_BORE
+	bool stop_update;
 
-	reweight_entity(cfs_rq, se, weight, weight);
+	/* Account the old weight before sampling the current burst penalty. */
+	if (se->on_rq)
+		update_curr(cfs_rq);
+	prio = effective_prio_bore(p);
+	stop_update = p->bore.stop_update;
+	p->bore.stop_update = true;
+#endif
+	weight = scale_load(sched_prio_to_weight[prio]);
+
+	if (load->weight != weight || se->runnable_weight != weight)
+		reweight_entity(cfs_rq, se, weight, weight);
 	load->inv_weight = sched_prio_to_wmult[prio];
+#ifdef CONFIG_SCHED_BORE
+	p->bore.stop_update = stop_update;
+#endif
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -5474,6 +5513,11 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int task_new = flags & ENQUEUE_WAKEUP_NEW;
 #endif
 	int idle_h_nr_running = idle_policy(p->policy);
+
+#ifdef CONFIG_SCHED_BORE
+	if (static_branch_likely(&sched_bore_key) && (flags & ENQUEUE_WAKEUP_NEW))
+		flags |= ENQUEUE_INITIAL;
+#endif
 
 #ifdef CONFIG_SCHED_WALT
 	p->misfit = !task_fits_max(p, rq->cpu);
@@ -11969,6 +12013,8 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 	attach_task_cfs_rq(p);
 #ifdef CONFIG_SCHED_BORE
 	reset_task_bore(p);
+	if (!idle_policy(p->policy))
+		reweight_task(p, effective_prio_bore(p));
 #endif
 
 	if (task_on_rq_queued(p)) {
