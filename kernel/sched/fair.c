@@ -3091,7 +3091,9 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 		avruntime = avg_vruntime(cfs_rq);
 		if (!curr)
 			__dequeue_entity(cfs_rq, se);
-                update_load_sub(&cfs_rq->load, se->load.weight);
+		update_load_sub(&cfs_rq->load, se->load.weight);
+		if (!parent_entity(se))
+			update_load_sub(&rq_of(cfs_rq)->load, se->load.weight);
 		dequeue_runnable_load_avg(cfs_rq, se);
 	}
 	dequeue_load_avg(cfs_rq, se);
@@ -3099,8 +3101,8 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	se->runnable_weight = runnable;
 
 	if (se->on_rq) {
-			reweight_eevdf(se, avruntime, weight);
-				} else {
+		reweight_eevdf(se, avruntime, weight);
+	} else {
 		/*
 		 * Because we keep se->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
 		 * we need to scale se->vlag when w_i changes.
@@ -3122,7 +3124,9 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 
 	enqueue_load_avg(cfs_rq, se);
 	if (se->on_rq) {
-                update_load_add(&cfs_rq->load, se->load.weight);
+		update_load_add(&cfs_rq->load, se->load.weight);
+		if (!parent_entity(se))
+			update_load_add(&rq_of(cfs_rq)->load, se->load.weight);
 		enqueue_runnable_load_avg(cfs_rq, se);
 		if (!curr)
 			__enqueue_entity(cfs_rq, se);
@@ -3316,7 +3320,8 @@ static void update_cfs_group(struct sched_entity *se)
 	runnable = calc_group_runnable(gcfs_rq, shares);
 #endif
 
-	if (unlikely(se->load.weight != shares))
+	if (unlikely(se->load.weight != shares ||
+		     se->runnable_weight != runnable))
 		reweight_entity(cfs_rq_of(se), se, shares, runnable);
 }
 
