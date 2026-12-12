@@ -23,11 +23,11 @@
 
 /* Reclaim target in MiB and timing values in milliseconds. */
 int slmk_minfree = 128;
-int slmk_timeout_ms = 200;
-int slmk_delay_ms = 60;
+int slmk_timeout_ms = 100;
+int slmk_delay_ms = 40;
 
 /* Minimum VM pressure level that triggers reclaim. */
-int slmk_pressure_level = 100;
+int slmk_pressure_level = 98;
 
 struct victim_info {
 	struct task_struct *tsk;
