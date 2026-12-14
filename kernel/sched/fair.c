@@ -8964,12 +8964,6 @@ static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
 	return min_t(unsigned long, util, capacity_orig_of(cpu));
 }
 
-unsigned long sched_get_rt_rq_util(int cpu)
-{
-	struct rq *rq = cpu_rq(cpu);
-	return cpu_util_rt(rq);
-}
-
 /*
  * compute_energy_simplified(): Estimates the energy that would be consumed
  * if @p was migrated to @dst_cpu. compute_energy_simplified() predicts what
@@ -8980,7 +8974,7 @@ unsigned long sched_get_rt_rq_util(int cpu)
 static long compute_energy_simplified(struct task_struct *p, int dst_cpu,
 			    struct perf_domain *pd)
 {
-	long util, max_util, sum_util, energy = 0;
+	unsigned long max_util, sum_util, energy = 0;
 	int cpu;
 
 	while (pd) {
@@ -8996,9 +8990,20 @@ static long compute_energy_simplified(struct task_struct *p, int dst_cpu,
 		 * by compute_energy().
 		 */
 		for_each_cpu_and(cpu, perf_domain_span(pd), cpu_online_mask) {
+			struct task_struct *tsk = cpu == dst_cpu ? p : NULL;
+			struct rq *rq = cpu_rq(cpu);
+			struct cpu_perf_limits limits;
+			unsigned long util, perf, capacity;
+
+			/* Only the destination acquires the task's hints. */
+			limits = uclamp_rq_limits(rq, tsk);
+			capacity = arch_scale_cpu_capacity(NULL, cpu);
 			util = cpu_util_next(cpu, p, dst_cpu);
-			util += sched_get_rt_rq_util(cpu);
-			max_util = max(util, max_util);
+			util = effective_cpu_util(rq, util, capacity, &limits);
+			perf = sugov_effective_cpu_perf(util, limits);
+
+			/* Clamps affect the shared OPP, not the busy time. */
+			max_util = max(max_util, perf);
 			sum_util += util;
 		}
 
