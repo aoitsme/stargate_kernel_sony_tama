@@ -224,13 +224,43 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
+static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
+				       unsigned long capacity)
+{
+	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
+
+	if (!sg_cpu->iowait_boost)
+		return 0;
+
+	if (!sg_policy->tunables->iowait_boost_enable) {
+		sg_cpu->iowait_boost = 0;
+		sg_cpu->iowait_boost_pending = false;
+		return 0;
+	}
+
+	if (sg_cpu->iowait_boost_pending) {
+		sg_cpu->iowait_boost_pending = false;
+	} else {
+		sg_cpu->iowait_boost >>= 1;
+		if (sg_cpu->iowait_boost < sg_policy->policy->min) {
+			sg_cpu->iowait_boost = 0;
+			return 0;
+		}
+	}
+
+	/* Convert from kHz using this CPU's own capacity. */
+	return div_u64((u64)sg_cpu->iowait_boost * capacity,
+		       sg_cpu->iowait_boost_max);
+}
+
 static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
-	unsigned long util, irq, max;
+	unsigned long util, irq, max, boost;
 
 	sg_cpu->max = max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
+	boost = sugov_iowait_apply(sg_cpu, max);
 
 	irq = cpu_util_irq(rq);
 
@@ -240,6 +270,7 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 	/* Sum rq utilization */
 	util = cpu_util_cfs(rq);
 	util += cpu_util_rt(rq);
+	util = max(util, boost);
 
 #ifdef CONFIG_UCLAMP_TASK
 	util = uclamp_rq_util_with(rq, util, NULL);
@@ -287,10 +318,11 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 	if (!sg_policy->tunables->iowait_boost_enable)
 		return;
 
-	/* Clear iowait_boost if the CPU apprears to have been idle. */
+	/* Reset the boost after an idle interval. */
 	if (sg_cpu->iowait_boost) {
 		s64 delta_ns = time - sg_cpu->last_update;
- 		if (delta_ns > TICK_NSEC) {
+
+		if (delta_ns > TICK_NSEC) {
 			sg_cpu->iowait_boost = 0;
 			sg_cpu->iowait_boost_pending = false;
 		}
@@ -309,48 +341,6 @@ static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 		} else {
 			sg_cpu->iowait_boost = sg_cpu->sg_policy->policy->min;
 		}
-	}
-}
-
-static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, unsigned long *util,
-			       unsigned long *max)
-{
-	unsigned int boost_util, boost_max;
-
-	if (!sg_cpu->iowait_boost)
-		return;
-
-	if (sg_cpu->iowait_boost_pending) {
-		sg_cpu->iowait_boost_pending = false;
-	} else {
-		sg_cpu->iowait_boost >>= 1;
-		if (sg_cpu->iowait_boost < sg_cpu->sg_policy->policy->min) {
-			sg_cpu->iowait_boost = 0;
-			return;
-		}
-	}
-
-	boost_util = sg_cpu->iowait_boost;
-	boost_max = sg_cpu->iowait_boost_max;
-
-	if (*util * boost_max < *max * boost_util) {
-		/*
-		 * iowait_boost is expressed in frequency units while uclamp
-		 * values use capacity units. Convert the requested boost
-		 * before clamping it and scale the result back.
-		 */
-		unsigned long boost_cap, clamped;
-
-		boost_cap = div_u64((u64)boost_util * SCHED_CAPACITY_SCALE,
-				    boost_max);
-		clamped = uclamp_rq_util_with(cpu_rq(sg_cpu->cpu), boost_cap,
-					      NULL);
-		if (clamped != boost_cap)
-			boost_util = div_u64((u64)clamped * boost_max,
-					     SCHED_CAPACITY_SCALE);
-
-		*util = boost_util;
-		*max = boost_max;
 	}
 }
 
@@ -411,7 +401,6 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	} else {
 		util = sugov_get_util(sg_cpu);
 		max = sg_cpu->max;
-		sugov_iowait_boost(sg_cpu, &util, &max);
 		next_f = get_next_freq(sg_policy, util, max);
 		/*
 		 * Do not reduce the frequency if the CPU has not been idle
@@ -465,8 +454,6 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 			util = j_util;
 			max = j_max;
 		}
-
-		sugov_iowait_boost(j_sg_cpu, &util, &max);
 	}
 
 	return get_next_freq(sg_policy, util, max);
@@ -487,7 +474,6 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	raw_spin_lock(&sg_policy->update_lock);
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
-	sugov_get_util(sg_cpu);
 	sg_cpu->flags = flags;
 
 	sugov_set_iowait_boost(sg_cpu, time, flags);
