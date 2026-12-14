@@ -2,18 +2,18 @@
  * Using the avg_vruntime, do the right thing and preserve lag across
  * sleep+wake cycles. EEVDF placement strategy #1, #2 if disabled.
  */
-SCHED_FEAT(PLACE_LAG, false)
+SCHED_FEAT(PLACE_LAG, true)
 /*
  * Give new tasks half a slice to ease into the competition.
  */
-SCHED_FEAT(PLACE_DEADLINE_INITIAL, false)
+SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
 /*
  * Inhibit (wakeup) preemption until the current task has either matched the
  * 0-lag point or until is has exhausted it's slice.
  */
-SCHED_FEAT(RUN_TO_PARITY, false)
+SCHED_FEAT(RUN_TO_PARITY, true)
 /* Keep the remaining request relative to vruntime across migrations. */
-SCHED_FEAT(PLACE_REL_DEADLINE, false)
+SCHED_FEAT(PLACE_REL_DEADLINE, true)
 /* Shorter requests can interrupt a protected slice. */
 SCHED_FEAT(PREEMPT_SHORT, true)
 SCHED_FEAT(PICK_BUDDY, true)
@@ -101,7 +101,8 @@ SCHED_FEAT(ENERGY_AWARE, false)
  */
 SCHED_FEAT(MIN_CAPACITY_CAPPING, false)
 
-SCHED_FEAT(ENFORCE_ELIGIBILITY, false)
+/* Check lag for EEVDF selection and delayed dequeue. */
+SCHED_FEAT(ENFORCE_ELIGIBILITY, true)
 /*
  * Enforce the priority of candidates selected by find_best_target()
  * ON: If the target CPU saves any energy, use that.
