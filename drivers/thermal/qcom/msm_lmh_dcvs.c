@@ -30,6 +30,7 @@
 #include <linux/timer.h>
 #include <linux/pm_opp.h>
 #include <linux/cpu_cooling.h>
+#include <linux/cpufreq.h>
 #include <linux/atomic.h>
 #include <linux/regulator/consumer.h>
 
@@ -124,7 +125,7 @@ static int limits_dcvs_get_freq_limits(uint32_t cpu, unsigned long *max_freq,
 {
 	unsigned long freq_ceil = UINT_MAX, freq_floor = 0;
 	struct device *cpu_dev = NULL;
-	int ret = 0;
+	struct dev_pm_opp *opp;
 
 	cpu_dev = get_cpu_device(cpu);
 	if (!cpu_dev) {
@@ -132,13 +133,20 @@ static int limits_dcvs_get_freq_limits(uint32_t cpu, unsigned long *max_freq,
 		return -ENODEV;
 	}
 
-	dev_pm_opp_find_freq_floor(cpu_dev, &freq_ceil);
-	dev_pm_opp_find_freq_ceil(cpu_dev, &freq_floor);
+	opp = dev_pm_opp_find_freq_floor(cpu_dev, &freq_ceil);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	opp = dev_pm_opp_find_freq_ceil(cpu_dev, &freq_floor);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
 
 	*max_freq = freq_ceil / 1000;
 	*min_freq = freq_floor / 1000;
 
-	return ret;
+	return 0;
 }
 
 static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
@@ -168,12 +176,13 @@ static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
 	 * fail with -ERANGE and we need to match to the lowest
 	 * frequency using freq_ceil.
 	 */
-	if (IS_ERR(opp_entry) && PTR_ERR(opp_entry) == -ERANGE) {
+	if (IS_ERR(opp_entry) && PTR_ERR(opp_entry) == -ERANGE)
 		opp_entry = dev_pm_opp_find_freq_ceil(cpu_dev, &freq_val);
-		if (IS_ERR(opp_entry))
-			dev_err(cpu_dev, "frequency:%lu. opp error:%ld\n",
-					freq_val, PTR_ERR(opp_entry));
-	}
+	if (IS_ERR(opp_entry))
+		dev_err(cpu_dev, "frequency:%lu. opp error:%ld\n",
+			freq_val, PTR_ERR(opp_entry));
+	else
+		dev_pm_opp_put(opp_entry);
 	max_limit = FREQ_HZ_TO_KHZ(freq_val);
 
 	sched_update_cpu_freq_min_max(&hw->core_map, 0, max_limit);
@@ -440,6 +449,7 @@ static void register_cooling_device(struct work_struct *work)
 			policy = cpufreq_cpu_get(cpu);
 			if (!policy) {
 				pr_err("no policy for cpu%d\n", cpu);
+				idx++;
 				continue;
 			}
 			hw->cdev_data[idx].max_freq = U32_MAX;
@@ -448,6 +458,7 @@ static void register_cooling_device(struct work_struct *work)
 					cpufreq_platform_cooling_register(
 							policy, &cd_ops);
 			if (IS_ERR_OR_NULL(hw->cdev_data[idx].cdev)) {
+				cpufreq_cpu_put(policy);
 				pr_err("CPU:%u cdev register error:%ld\n",
 					cpu, PTR_ERR(hw->cdev_data[idx].cdev));
 				hw->cdev_data[idx].cdev = NULL;
