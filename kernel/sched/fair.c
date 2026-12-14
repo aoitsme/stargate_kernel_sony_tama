@@ -6844,33 +6844,57 @@ static unsigned long cpu_util_wake(int cpu, struct task_struct *p)
 	return min_t(unsigned long, util, capacity_orig_of(cpu));
 }
 
+/*
+ * Both energy models need busy time and the performance that schedutil
+ * would request. Only the target CPU gains the waking task's clamps.
+ */
+static unsigned long eas_cpu_util(int cpu, unsigned long util,
+				  struct task_struct *tsk, unsigned long *perf)
+{
+	unsigned long capacity = arch_scale_cpu_capacity(NULL, cpu);
+	struct rq *rq = cpu_rq(cpu);
+	struct cpu_perf_limits limits;
+
+	if (perf)
+		limits = uclamp_rq_limits(rq, tsk);
+
+	util = effective_cpu_util(rq, util, capacity, perf ? &limits : NULL);
+	if (perf) {
+		*perf = sugov_effective_cpu_perf(util, limits);
+		*perf = max(*perf, capacity_min_of(cpu));
+	}
+
+	return util;
+}
+
+static unsigned long group_cpu_util(struct energy_env *eenv, int cpu_idx,
+				    int cpu, unsigned long *perf)
+{
+	bool target = cpu == eenv->cpu[cpu_idx].cpu_id;
+	unsigned long util = cpu_util_wake(cpu, eenv->p);
+
+	if (target)
+		util += eenv->util_delta;
+
+#ifdef CONFIG_SCHED_WALT
+	/* WALT's cumulative demand already includes RT and DL tasks. */
+	if (!walt_disabled && sysctl_sched_use_walt_cpu_util) {
+		if (perf)
+			*perf = max(util, capacity_min_of(cpu));
+		return util;
+	}
+#endif
+	return eas_cpu_util(cpu, util, target ? eenv->p : NULL, perf);
+}
+
 static unsigned long group_max_util(struct energy_env *eenv, int cpu_idx)
 {
-	unsigned long max_util = 0;
-	unsigned long util;
+	unsigned long max_util = 0, perf;
 	int cpu;
 
 	for_each_cpu(cpu, sched_group_cpus(eenv->sg_cap)) {
-		util = cpu_util_wake(cpu, eenv->p);
-
-		/*
-		 * If we are looking at the target CPU specified by the eenv,
-		 * then we should add the (estimated) utilization of the task
-		 * assuming we will wake it up on that CPU.
-		 */
-		if (unlikely(cpu == eenv->cpu[cpu_idx].cpu_id))
-			util += eenv->util_delta;
-
-		max_util = max(max_util, util);
-
-		/*
-		 * Take into account any minimum frequency imposed
-		 * elsewhere which limits the energy states available
-		 * If the MIN_CAPACITY_CAPPING feature is not enabled
-		 * capacity_min_of will return 0 (not capped).
-		 */
-		max_util = max(max_util, capacity_min_of(cpu));
-
+		group_cpu_util(eenv, cpu_idx, cpu, &perf);
+		max_util = max(max_util, perf);
 	}
 
 	return max_util;
@@ -6895,16 +6919,7 @@ long group_norm_util(struct energy_env *eenv, int cpu_idx)
 	int cpu;
 
 	for_each_cpu(cpu, sched_group_cpus(eenv->sg)) {
-		util = cpu_util_wake(cpu, eenv->p);
-
-		/*
-		 * If we are looking at the target CPU specified by the eenv,
-		 * then we should add the (estimated) utilization of the task
-		 * assuming we will wake it up on that CPU.
-		 */
-		if (unlikely(cpu == eenv->cpu[cpu_idx].cpu_id))
-			util += eenv->util_delta;
-
+		util = group_cpu_util(eenv, cpu_idx, cpu, NULL);
 		util_sum += __cpu_norm_util(util, capacity);
 	}
 
@@ -6965,11 +6980,8 @@ static int group_idle_state(struct energy_env *eenv, int cpu_idx)
 	 * Try to estimate if a deeper idle state is
 	 * achievable when we move the task.
 	 */
-	for_each_cpu(i, sched_group_cpus(sg)) {
-		grp_util += cpu_util_wake(i, eenv->p);
-		if (unlikely(i == eenv->cpu[cpu_idx].cpu_id))
-			grp_util += eenv->util_delta;
-	}
+	for_each_cpu(i, sched_group_cpus(sg))
+		grp_util += group_cpu_util(eenv, cpu_idx, i, NULL);
 
 	if (grp_util <=
 		((long)sg->sgc->max_capacity * (int)sg->group_weight)) {
@@ -8985,20 +8997,11 @@ static long compute_energy_simplified(struct task_struct *p, int dst_cpu,
 		 */
 		for_each_cpu_and(cpu, perf_domain_span(pd), cpu_online_mask) {
 			struct task_struct *tsk = cpu == dst_cpu ? p : NULL;
-			struct rq *rq = cpu_rq(cpu);
-			struct cpu_perf_limits limits;
-			unsigned long util, perf, capacity;
+			unsigned long util, perf;
 
-			/* Only the destination acquires the task's hints. */
-			limits = uclamp_rq_limits(rq, tsk);
-			capacity = arch_scale_cpu_capacity(NULL, cpu);
 			util = cpu_util_next(cpu, p, dst_cpu);
-			util = effective_cpu_util(rq, util, capacity, &limits);
-			perf = sugov_effective_cpu_perf(util, limits);
-
-			/* Clamps affect the shared OPP, not the busy time. */
+			sum_util += eas_cpu_util(cpu, util, tsk, &perf);
 			max_util = max(max_util, perf);
-			sum_util += util;
 		}
 
 		energy += em_pd_energy(pd->obj, max_util, sum_util);
