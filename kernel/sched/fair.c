@@ -8385,6 +8385,11 @@ retry:
 			 */
 			min_capped_util = max(new_util, capacity_min_of(i));
 
+			/* Include the rq-wide clamps that will be active after @p
+			 * becomes runnable; the task clamp alone is insufficient. */
+			new_util = uclamp_rq_util_with(cpu_rq(i), new_util, p);
+			min_capped_util = max(new_util, capacity_min_of(i));
+
 			if (!fits_capacity(new_util, capacity_of(i)))
 				continue;
 
