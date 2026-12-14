@@ -1545,7 +1545,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags)
 {
 	struct task_struct *curr, *tgt_task;
 	struct rq *rq;
-	bool may_not_preempt;
+	bool may_not_preempt, need_search;
 
 	/* For anything but wake ups, just return the task_cpu */
 	if (sd_flag != SD_BALANCE_WAKE && sd_flag != SD_BALANCE_FORK)
@@ -1589,13 +1589,12 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags)
 	 * will have to sort it out.
 	 */
 	may_not_preempt = task_may_not_preempt(curr, cpu);
-	if (energy_aware() || may_not_preempt ||
-	     !rt_task_fits_capacity(p, cpu) ||
-	     (unlikely(rt_task(curr)) &&
-	     (tsk_nr_cpus_allowed(curr) < 2 ||
-	      curr->prio <= p->prio))) {
+	need_search = energy_aware() || may_not_preempt ||
+		      (unlikely(rt_task(curr)) &&
+		       (tsk_nr_cpus_allowed(curr) < 2 ||
+			curr->prio <= p->prio));
+	if (need_search || !rt_task_fits_capacity(p, cpu)) {
 		int target = find_lowest_rq(p);
-
 
 		/*
 		 * Check once for losing a race with the other core's irq
@@ -1609,14 +1608,16 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags)
 		}
 
 		/*
+		 * A capacity-only search must actually improve the fit.
 		 * If cpu is non-preemptible, prefer remote cpu
 		 * even if it's running a higher-prio task.
 		 * Otherwise: Don't bother moving it if the
 		 * destination CPU is not running a lower priority task.
 		 */
 		if (target != -1 &&
-		   (may_not_preempt ||
-		    p->prio < cpu_rq(target)->rt.highest_prio.curr))
+		    (need_search || rt_task_fits_capacity(p, target)) &&
+		    (may_not_preempt ||
+		     p->prio < cpu_rq(target)->rt.highest_prio.curr))
 			cpu = target;
 	}
 	rcu_read_unlock();
@@ -1632,7 +1633,7 @@ static void check_preempt_equal_prio(struct rq *rq, struct task_struct *p)
 	 * let's hope p can move out.
 	 */
 	if (tsk_nr_cpus_allowed(rq->curr) == 1 ||
-	    !cpupri_find(&rq->rd->cpupri, rq->curr, NULL, NULL))
+	    !cpupri_find(&rq->rd->cpupri, rq->curr, NULL))
 		return;
 
 	/*
@@ -1640,7 +1641,7 @@ static void check_preempt_equal_prio(struct rq *rq, struct task_struct *p)
 	 * see if it is pushed or pulled somewhere else.
 	 */
 	if (tsk_nr_cpus_allowed(p) != 1
-	    && cpupri_find(&rq->rd->cpupri, p, NULL, NULL))
+	    && cpupri_find(&rq->rd->cpupri, p, NULL))
 		return;
 
 	/*
@@ -1794,9 +1795,9 @@ static void put_prev_task_rt(struct rq *rq, struct task_struct *p)
 
 static int pick_rt_task(struct rq *rq, struct task_struct *p, int cpu)
 {
+	/* Let a higher priority task run even if its minimum cannot be met. */
 	if (!task_running(rq, p) &&
-	    cpumask_test_cpu(cpu, tsk_cpus_allowed(p)) &&
-	    rt_task_fits_capacity(p, cpu))
+	    cpumask_test_cpu(cpu, tsk_cpus_allowed(p)))
 		return 1;
 	return 0;
 }
@@ -1840,9 +1841,10 @@ static int find_lowest_rq(struct task_struct *task)
 {
 	struct sched_domain *sd;
 	struct sched_group *sg, *sg_target;
+	struct cpupri *cpupri;
 	struct cpumask *lowest_mask = this_cpu_cpumask_var_ptr(local_cpu_mask);
 	int this_cpu = smp_processor_id();
-	int cpu = -1, best_cpu;
+	int cpu = -1, best_cpu, found;
 	struct cpumask search_cpu, backup_search_cpu;
 	unsigned long cpu_capacity;
 	unsigned long best_capacity;
@@ -1865,8 +1867,13 @@ static int find_lowest_rq(struct task_struct *task)
 	if (tsk_nr_cpus_allowed(task) == 1)
 		return -1; /* No other targets possible */
 
-	if (!cpupri_find(&task_rq(task)->rd->cpupri, task, lowest_mask,
-			 rt_task_fits_capacity))
+	cpupri = &task_rq(task)->rd->cpupri;
+	if (uclamp_is_used() && static_branch_unlikely(&sched_asym_cpucapacity))
+		found = cpupri_find_fitness(cpupri, task, lowest_mask,
+					    rt_task_fits_capacity);
+	else
+		found = cpupri_find(cpupri, task, lowest_mask);
+	if (!found)
 		return -1; /* No targets found */
 
 	if (energy_aware()) {
@@ -2526,7 +2533,7 @@ static void task_woken_rt(struct rq *rq, struct task_struct *p)
 			    (tsk_nr_cpus_allowed(rq->curr) < 2 ||
 			     rq->curr->prio <= p->prio);
 
-	if (need_to_push || !rt_task_fits_capacity(p, cpu_of(rq)))
+	if (need_to_push)
 		push_rt_tasks(rq);
 }
 
@@ -2599,10 +2606,7 @@ static void switched_to_rt(struct rq *rq, struct task_struct *p)
 	 */
 	if (task_on_rq_queued(p) && rq->curr != p) {
 #ifdef CONFIG_SMP
-		bool need_to_push = rq->rt.overloaded ||
-				    !rt_task_fits_capacity(p, cpu_of(rq));
-
-		if (tsk_nr_cpus_allowed(p) > 1 && need_to_push)
+		if (tsk_nr_cpus_allowed(p) > 1 && rq->rt.overloaded)
 			queue_push_tasks(rq);
 #endif /* CONFIG_SMP */
 		if (p->prio < rq->curr->prio && cpu_online(cpu_of(rq)))
