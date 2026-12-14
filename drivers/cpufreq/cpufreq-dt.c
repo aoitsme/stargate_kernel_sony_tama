@@ -49,10 +49,9 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
 
 	ret = dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
 
-	if (!ret) {
-		arch_set_freq_scale(policy->related_cpus, freq,
+	if (!ret)
+		scale_freq_capacity(policy->related_cpus, freq,
 				    policy->cpuinfo.max_freq);
-	}
 
 	return ret;
 }
@@ -152,7 +151,6 @@ static int resources_available(void)
 
 static int cpufreq_init(struct cpufreq_policy *policy)
 {
-	struct em_data_callback em_cb = EM_DATA_CB(of_dev_pm_opp_get_cpu_power);
 	struct cpufreq_frequency_table *freq_table;
 	struct opp_table *opp_table = NULL;
 	struct private_data *priv;
@@ -302,6 +300,8 @@ static int cpufreq_init(struct cpufreq_policy *policy)
          */
 	policy->up_transition_delay_us = transition_latency / NSEC_PER_USEC;
 	policy->down_transition_delay_us = 50000; /* 50ms */
+
+	dev_pm_opp_of_register_em(policy->cpus);
 
 	return 0;
 
