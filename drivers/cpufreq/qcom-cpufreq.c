@@ -313,8 +313,7 @@ static struct freq_attr *msm_freq_attr[] = {
 
 static void msm_cpufreq_ready(struct cpufreq_policy *policy)
 {
-	struct device_node *np, *lmh_node;
-	unsigned int cpu = 0;
+	struct device_node *np;
 
 	if (cdev[policy->cpu])
 		return;
@@ -323,37 +322,10 @@ static void msm_cpufreq_ready(struct cpufreq_policy *policy)
 	if (WARN_ON(!np))
 		return;
 
-	/*
-	 * For now, just loading the cooling device;
-	 * thermal DT code takes care of matching them.
-	 */
-	if (of_find_property(np, "#cooling-cells", NULL)) {
-		lmh_node = of_parse_phandle(np, "qcom,lmh-dcvs", 0);
-		if (lmh_node) {
-			of_node_put(lmh_node);
-			goto ready_exit;
-		}
+	/* LMH registers its own platform cooling devices. */
+	if (!of_find_property(np, "qcom,lmh-dcvs", NULL))
+		cdev[policy->cpu] = of_cpufreq_cooling_register(policy);
 
-		for_each_cpu(cpu, policy->related_cpus) {
-			cpumask_t cpu_mask  = CPU_MASK_NONE;
-
-			of_node_put(np);
-			np = of_cpu_device_node_get(cpu);
-			if (WARN_ON(!np))
-				return;
-
-			cpumask_set_cpu(cpu, &cpu_mask);
-			cdev[cpu] = of_cpufreq_cooling_register(np, &cpu_mask);
-			if (IS_ERR(cdev[cpu])) {
-				pr_err(
-				"running cpufreq for CPU%d without cooling dev: %ld\n",
-				cpu, PTR_ERR(cdev[cpu]));
-				cdev[cpu] = NULL;
-			}
-		}
-	}
-
-ready_exit:
 	of_node_put(np);
 }
 
