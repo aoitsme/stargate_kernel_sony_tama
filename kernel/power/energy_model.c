@@ -10,8 +10,10 @@
 
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/cpuset.h>
 #include <linux/energy_model.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 /* Mapping of each CPU to the performance domain to which it belongs. */
 static DEFINE_PER_CPU(struct em_perf_domain *, em_data);
@@ -23,6 +25,13 @@ static DEFINE_PER_CPU(struct em_perf_domain *, em_data);
 static DEFINE_MUTEX(em_pd_mutex);
 
 static struct kobject *em_kobject;
+
+/* Drivers may register EM while holding CPU hotplug or CPUFreq locks. */
+static void em_rebuild_sched_domains(struct work_struct *work)
+{
+	rebuild_sched_domains();
+}
+static DECLARE_WORK(em_rebuild_work, em_rebuild_sched_domains);
 
 /* Getters for the attributes of em_perf_domain objects */
 struct em_pd_attr {
@@ -93,7 +102,16 @@ static const struct sysfs_ops em_pd_sysfs_ops = {
 	.show	= show,
 };
 
+static void em_pd_release(struct kobject *kobj)
+{
+	struct em_perf_domain *pd = to_pd(kobj);
+
+	kfree(pd->table);
+	kfree(pd);
+}
+
 static struct kobj_type ktype_em_pd = {
+	.release	= em_pd_release,
 	.sysfs_ops	= &em_pd_sysfs_ops,
 	.default_attrs	= em_pd_default_attrs,
 };
@@ -187,12 +205,13 @@ static struct em_perf_domain *em_create_pd(cpumask_t *span, int nr_states,
 	pd->nr_cap_states = nr_states;
 	cpumask_copy(to_cpumask(pd->cpus), span);
 
-
 	ret = kobject_init_and_add(&pd->kobj, &ktype_em_pd, em_kobject,
-							   "pd%u", cpu);
-	if (ret)
+				   "pd%u", cpu);
+	if (ret) {
 		pr_err("pd%d: failed kobject_init_and_add(): %d\n", cpu, ret);
-
+		kobject_put(&pd->kobj);
+		return NULL;
+	}
 
 	return pd;
 
@@ -238,7 +257,8 @@ int em_register_perf_domain(cpumask_t *span, unsigned int nr_states,
 	struct em_perf_domain *pd;
 	int cpu, ret = 0;
 
-	if (!span || !nr_states || !cb)
+	if (!span || cpumask_empty(span) ||
+	    !cpumask_subset(span, cpu_possible_mask) || !nr_states || !cb)
 		return -EINVAL;
 
 	/*
@@ -296,6 +316,8 @@ int em_register_perf_domain(cpumask_t *span, unsigned int nr_states,
 	pr_debug("Created perf domain %*pbl\n", cpumask_pr_args(span));
 unlock:
 	mutex_unlock(&em_pd_mutex);
+	if (!ret)
+		schedule_work(&em_rebuild_work);
 
 	return ret;
 }
