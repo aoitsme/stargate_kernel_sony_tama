@@ -8795,7 +8795,7 @@ void partition_sched_domains(int ndoms_new, cpumask_var_t doms_new[],
 	for (i = 0; i < ndoms_cur; i++) {
 		for (j = 0; j < n && !new_topology; j++) {
 			if (cpumask_equal(doms_cur[i], doms_new[j]) &&
-	    			dattrs_equal(dattr_cur, i, dattr_new, j))
+			    dattrs_equal(dattr_cur, i, dattr_new, j))
 				goto match1;
 		}
 		/* no match - a current sched domain not in new doms_new[] */
@@ -8830,13 +8830,13 @@ match2:
 	for (i = 0; i < ndoms_new; i++) {
 		for (j = 0; j < n; j++) {
 			if (cpumask_equal(doms_new[i], doms_cur[j]) &&
-					cpu_rq(cpumask_first(doms_cur[j]))->rd->pd)
+			    cpu_rq(cpumask_first(doms_cur[j]))->rd->pd)
 				goto match3;
-	}
-	/* No match - add perf. domains for a new rd */
-	build_perf_domains(doms_new[i]);
+		}
+		/* No match - add perf. domains for a new rd */
+		build_perf_domains(doms_new[i]);
 match3:
-	;
+		;
 	}
 #endif
 
