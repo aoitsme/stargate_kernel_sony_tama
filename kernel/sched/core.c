@@ -1786,6 +1786,16 @@ struct migration_arg {
 };
 
 /*
+ * A load balancer can drop rq->lock between detach_task() and attach_task().
+ * The task is still runnable then, but it must not be dequeued a second time.
+ * Delayed sleepers are still queued but must wait for their next wakeup.
+ */
+static inline bool task_queued_for_migration(struct task_struct *p)
+{
+	return task_on_rq_queued(p) && !p->se.sched_delayed;
+}
+
+/*
  * Move (not current) task off this cpu, onto dest cpu. We're doing
  * this because either it can't run here any more (set_cpus_allowed()
  * away from this CPU, or CPU going down), or because we're
@@ -1845,7 +1855,7 @@ static int migration_cpu_stop(void *data)
 	 * we're holding p->pi_lock.
 	 */
 	if (task_rq(p) == rq) {
-		if (task_is_runnable(p)) {
+		if (task_queued_for_migration(p)) {
 			rq = __migrate_task(rq, p, arg->dest_cpu);
 			moved = true;
 		} else {
@@ -2049,7 +2059,7 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 
 static void __migrate_swap_task(struct task_struct *p, int cpu)
 {
-	if (task_is_runnable(p)) {
+	if (task_queued_for_migration(p)) {
 		struct rq *src_rq, *dst_rq;
 
 		src_rq = task_rq(p);
@@ -6696,7 +6706,7 @@ static void migrate_tasks(struct rq *dead_rq, bool migrate_pinned_tasks)
 		 * interferred since we don't stop all CPUs. Ignore warning for
 		 * this case.
 		 */
-		if (task_rq(next) != rq || !task_is_runnable(next)) {
+		if (task_rq(next) != rq || !task_queued_for_migration(next)) {
 			WARN_ON(migrate_pinned_tasks);
 			raw_spin_unlock(&next->pi_lock);
 			continue;
