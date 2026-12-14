@@ -334,6 +334,21 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, unsigned long *util,
 	boost_max = sg_cpu->iowait_boost_max;
 
 	if (*util * boost_max < *max * boost_util) {
+		/*
+		 * iowait_boost is expressed in frequency units while uclamp
+		 * values use capacity units. Convert the requested boost
+		 * before clamping it and scale the result back.
+		 */
+		unsigned long boost_cap, clamped;
+
+		boost_cap = div_u64((u64)boost_util * SCHED_CAPACITY_SCALE,
+				    boost_max);
+		clamped = uclamp_rq_util_with(cpu_rq(sg_cpu->cpu), boost_cap,
+					      NULL);
+		if (clamped != boost_cap)
+			boost_util = div_u64((u64)clamped * boost_max,
+					     SCHED_CAPACITY_SCALE);
+
 		*util = boost_util;
 		*max = boost_max;
 	}
