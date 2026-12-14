@@ -28,6 +28,7 @@
 #include <linux/module.h>
 #include <linux/hardirq.h>
 #include <linux/topology.h>
+#include <linux/sched.h>
 
 #define define_id_show_func(name)				\
 static ssize_t name##_show(struct device *dev,			\
@@ -112,7 +113,7 @@ static struct attribute_group topology_attr_group = {
 
 DEFINE_PER_CPU(unsigned long, thermal_pressure);
 
-void arch_set_thermal_pressure(struct cpumask *cpus,
+void arch_set_thermal_pressure(const struct cpumask *cpus,
 			       unsigned long th_pressure)
 {
 	int cpu;
@@ -120,6 +121,25 @@ void arch_set_thermal_pressure(struct cpumask *cpus,
 	for_each_cpu(cpu, cpus)
 		WRITE_ONCE(per_cpu(thermal_pressure, cpu), th_pressure);
 }
+EXPORT_SYMBOL_GPL(arch_set_thermal_pressure);
+
+void topology_update_thermal_pressure(const struct cpumask *cpus,
+				      unsigned long capped_freq,
+				      unsigned int max_freq)
+{
+	unsigned long capacity = SCHED_CAPACITY_SCALE;
+
+	if (!max_freq || cpumask_empty(cpus))
+		return;
+#ifdef arch_scale_cpu_capacity
+	capacity = arch_scale_cpu_capacity(NULL, cpumask_first(cpus));
+#endif
+	/* Boost OPPs may exceed the nominal policy maximum. */
+	capped_freq = min_t(unsigned long, capped_freq, max_freq);
+	arch_set_thermal_pressure(cpus, capacity -
+			div_u64((u64)capped_freq * capacity, max_freq));
+}
+EXPORT_SYMBOL_GPL(topology_update_thermal_pressure);
 
 /* Add/Remove cpu_topology interface for CPU device */
 static int topology_add_dev(unsigned int cpu)
