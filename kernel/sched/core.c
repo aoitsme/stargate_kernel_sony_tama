@@ -8619,8 +8619,6 @@ static int build_sched_domains(const struct cpumask *cpu_map,
 		sd = NULL;
 		for_each_sd_topology(tl) {
 			sd = build_sched_domain(tl, cpu_map, attr, sd, i);
-			if (sd->flags & SD_ASYM_CPUCAPACITY)
-				has_asym = true;
 			if (tl == sched_domain_topology)
 				*per_cpu_ptr(d.sd, i) = sd;
 			if (tl->flags & SDTL_OVERLAP || sched_feat(FORCE_SD_OVERLAP))
@@ -8673,6 +8671,9 @@ static int build_sched_domains(const struct cpumask *cpu_map,
 		sd = *per_cpu_ptr(d.sd, i);
 
 		cpu_attach_domain(sd, d.rd, i);
+		/* Only count domains that survived topology pruning. */
+		if (rcu_access_pointer(per_cpu(sd_asym_cpucapacity, i)))
+			has_asym = true;
 	}
 	rcu_read_unlock();
 
@@ -8759,16 +8760,19 @@ static int init_sched_domains(const struct cpumask *cpu_map)
  */
 static void detach_destroy_domains(const struct cpumask *cpu_map)
 {
-	unsigned int cpu = cpumask_any(cpu_map);
+	bool has_asym = false;
 	int i;
 
-	if (rcu_access_pointer(per_cpu(sd_asym_cpucapacity, cpu)))
-		static_branch_dec(&sched_asym_cpucapacity);
-
 	rcu_read_lock();
-	for_each_cpu(i, cpu_map)
+	for_each_cpu(i, cpu_map) {
+		if (rcu_access_pointer(per_cpu(sd_asym_cpucapacity, i)))
+			has_asym = true;
 		cpu_attach_domain(NULL, &def_root_domain, i);
+	}
 	rcu_read_unlock();
+
+	if (has_asym)
+		static_branch_dec(&sched_asym_cpucapacity);
 }
 
 /* handle null as "default" */
