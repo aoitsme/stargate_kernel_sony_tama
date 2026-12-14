@@ -61,10 +61,8 @@ struct sugov_cpu {
 	unsigned int iowait_boost_max;
 	u64 last_update;
 
-	/* The fields below are only needed when sharing a policy. */
 	unsigned long bw_dl;
 	unsigned long max;
-	unsigned int flags;
 	unsigned int cpu;
 
 	/* The field below is for single-CPU policies only. */
@@ -124,10 +122,6 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 {
 	s64 delta_ns;
 
-	/* Limits changes and DL bandwidth increases must force an update. */
-	if (sg_policy->next_freq == UINT_MAX)
-		return false;
-
 	delta_ns = time - sg_policy->last_freq_update_time;
 
 	if (next_freq > sg_policy->next_freq &&
@@ -154,18 +148,18 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 				unsigned int next_freq)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
+	bool forced = sg_policy->need_freq_update;
 
+	sg_policy->need_freq_update = false;
 	if (sg_policy->next_freq == next_freq)
 		return;
 
-	if (sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
-		/* Don't cache a raw freq that didn't become next_freq */
-		sg_policy->cached_raw_freq = 0;
+	/* Policy limits and DL bandwidth increases bypass both delays. */
+	if (!forced && sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
+		/* Zero is a valid request when UCLAMP_MAX is zero. */
+		sg_policy->cached_raw_freq = UINT_MAX;
 		return;
 	}
-
-	if (sg_policy->next_freq == next_freq)
-		return;
 
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
@@ -219,7 +213,6 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
 
-	sg_policy->need_freq_update = false;
 	sg_policy->cached_raw_freq = freq;
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
@@ -373,7 +366,6 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned long util, max;
 	unsigned int next_f;
 	bool busy;
@@ -381,7 +373,6 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	if (flags & SCHED_CPUFREQ_PL)
 		return;
 
-	flags &= ~SCHED_CPUFREQ_RT;
 	sugov_set_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
@@ -394,24 +385,15 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	busy = use_pelt() && !sg_policy->need_freq_update &&
 	       sugov_cpu_is_busy(sg_cpu);
 
-	if (flags & SCHED_CPUFREQ_RT) {
-		/* clear cache when it's bypassed */
-		sg_policy->cached_raw_freq = 0;
-		next_f = policy->cpuinfo.max_freq;
-	} else {
-		util = sugov_get_util(sg_cpu);
-		max = sg_cpu->max;
-		next_f = get_next_freq(sg_policy, util, max);
-		/*
-		 * Do not reduce the frequency if the CPU has not been idle
-		 * recently, as the reduction is likely to be premature then.
-		 */
-		if (busy && next_f < sg_policy->next_freq &&
-		    sg_policy->next_freq != UINT_MAX) {
-			next_f = sg_policy->next_freq;
-			/* clear cache when it's bypassed */
-			sg_policy->cached_raw_freq = 0;
-		}
+	util = sugov_get_util(sg_cpu);
+	max = sg_cpu->max;
+	next_f = get_next_freq(sg_policy, util, max);
+
+	/* A busy CPU must still be able to follow a lower UCLAMP_MAX. */
+	if (busy && next_f < sg_policy->next_freq &&
+	    uclamp_rq_get(cpu_rq(sg_cpu->cpu), UCLAMP_MAX) >= max) {
+		next_f = sg_policy->next_freq;
+		sg_policy->cached_raw_freq = UINT_MAX;
 	}
 
 	sugov_update_commit(sg_policy, time, next_f);
@@ -442,11 +424,6 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 			j_sg_cpu->iowait_boost_pending = false;
 			continue;
 		}
-		if (j_sg_cpu->flags & SCHED_CPUFREQ_RT) {
-			/* clear cache when it's bypassed */
-			sg_policy->cached_raw_freq = 0;
-			return policy->cpuinfo.max_freq;
-		}
 
 		j_util = sugov_get_util(j_sg_cpu);
 		j_max = j_sg_cpu->max;
@@ -469,25 +446,15 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	if (flags & SCHED_CPUFREQ_PL)
 		return;
 
-	flags &= ~SCHED_CPUFREQ_RT;
-
 	raw_spin_lock(&sg_policy->update_lock);
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
-	sg_cpu->flags = flags;
 
 	sugov_set_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
 	if (sugov_should_update_freq(sg_policy, time)) {
-		if (flags & SCHED_CPUFREQ_RT) {
-			/* clear cache when it's bypassed */
-			sg_policy->cached_raw_freq = 0;
-			next_f = sg_policy->policy->cpuinfo.max_freq;
-		} else {
-			next_f = sugov_next_freq_shared(sg_cpu, time);
-		}
-
+		next_f = sugov_next_freq_shared(sg_cpu, time);
 		sugov_update_commit(sg_policy, time, next_f);
 	}
 
@@ -916,7 +883,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->work_in_progress = false;
 	sg_policy->limits_changed = false;
 	sg_policy->need_freq_update = false;
-	sg_policy->cached_raw_freq = 0;
+	sg_policy->cached_raw_freq = UINT_MAX;
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
@@ -924,8 +891,6 @@ static int sugov_start(struct cpufreq_policy *policy)
 		memset(sg_cpu, 0, sizeof(*sg_cpu));
 		sg_cpu->cpu = cpu;
 		sg_cpu->sg_policy = sg_policy;
-		sg_cpu->cpu = cpu;
-		sg_cpu->flags = 0;
 		sg_cpu->iowait_boost_max = policy->cpuinfo.max_freq;
 	}
 
