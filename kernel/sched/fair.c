@@ -3051,7 +3051,7 @@ static void reweight_eevdf(struct sched_entity *se, u64 avruntime,
 	 */
 	if (avruntime != se->vruntime) {
 		vlag = entity_lag(avruntime, se);
-		vlag = div_s64(vlag * old_weight);
+		vlag = div_s64(vlag * old_weight, weight);
 		se->vruntime = avruntime - vlag;
 	}
 
@@ -3068,7 +3068,7 @@ static void reweight_eevdf(struct sched_entity *se, u64 avruntime,
 	 *	   = V  + (d - V)*w/w'
 	 */
 	vslice = (s64)(se->deadline - avruntime);
-	vslice = div_s64(vslice * old_weight);
+	vslice = div_s64(vslice * old_weight, weight);
 	se->deadline = avruntime + vslice;
 }
 
@@ -3097,7 +3097,7 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 		 * Because we keep se->vlag = V - v_i, while: lag_i = w_i*(V - v_i),
 		 * we need to scale se->vlag when w_i changes.
 		 */
-		se->vlag = div_s64(se->vlag * se->load.weight);
+		se->vlag = div_s64(se->vlag * se->load.weight, weight);
 	}
 
 	update_load_set(&se->load, weight);
@@ -6890,7 +6890,7 @@ static int wake_affine(struct sched_domain *sd, struct task_struct *p,
 
 	if (this_load > 0) {
 		this_eff_load *= this_load +
-			effective_load(tg, this_cpu, weight);
+			effective_load(tg, this_cpu, weight, weight);
 
 		prev_eff_load *= load + effective_load(tg, prev_cpu, 0, weight);
 	}
