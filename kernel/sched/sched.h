@@ -2642,6 +2642,18 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 static inline void cpufreq_update_util(struct rq *rq, unsigned int flags) {}
 #endif /* CONFIG_CPU_FREQ */
 
+struct cpu_perf_limits {
+	unsigned long min;
+	unsigned long max;
+};
+
+static inline unsigned long apply_perf_limits(unsigned long util,
+					      struct cpu_perf_limits limits)
+{
+	/* A minimum requirement takes precedence over a conflicting cap. */
+	return max(limits.min, min(util, limits.max));
+}
+
 #ifdef CONFIG_UCLAMP_TASK
 unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
 
@@ -2660,59 +2672,6 @@ static inline void uclamp_rq_set(struct rq *rq, enum uclamp_id clamp_id,
 static inline bool uclamp_rq_is_idle(struct rq *rq)
 {
 	return rq->uclamp_flags & UCLAMP_FLAG_IDLE;
-}
-
-/**
- * uclamp_rq_util_with - clamp @util with @rq and @p effective uclamp values.
- * @rq:		The rq to clamp against. Must not be NULL.
- * @util:	The util value to clamp.
- * @p:		The task to clamp against. Can be NULL if you want to clamp
- *		against @rq only.
- *
- * Clamps the passed @util to the max(@rq, @p) effective uclamp values.
- *
- * If sched_uclamp_used static key is disabled, then just return the util
- * without any clamping since uclamp aggregation at the rq level in the fast
- * path is disabled, rendering this operation a NOP.
- *
- * Use uclamp_eff_value() if you don't care about uclamp values at rq level. It
- * will return the correct effective uclamp value of the task even if the
- * static key is disabled.
- */
-static __always_inline
-unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,
-				  struct task_struct *p)
-{
-	unsigned long min_util = 0;
-	unsigned long max_util = 0;
-
-	if (!static_branch_likely(&sched_uclamp_used))
-		return util;
-
-	if (p) {
-		min_util = uclamp_eff_value(p, UCLAMP_MIN);
-		max_util = uclamp_eff_value(p, UCLAMP_MAX);
-
-		/*
-		 * Ignore last runnable task's max clamp, as this task will
-		 * reset it. Similarly, no need to read the rq's min clamp.
-		 */
-		if (uclamp_rq_is_idle(rq))
-			goto out;
-	}
-
-	min_util = max_t(unsigned long, min_util, uclamp_rq_get(rq, UCLAMP_MIN));
-	max_util = max_t(unsigned long, max_util, uclamp_rq_get(rq, UCLAMP_MAX));
-out:
-	/*
-	 * Since CPU's {min,max}_util clamps are MAX aggregated considering
-	 * RUNNABLE tasks with _different_ clamps, we can end up with an
-	 * inversion. Fix it now when the clamps are applied.
-	 */
-	if (unlikely(min_util >= max_util))
-		return min_util;
-
-	return clamp(util, min_util, max_util);
 }
 
 /*
@@ -2739,13 +2698,6 @@ static inline unsigned long uclamp_eff_value(struct task_struct *p,
 	return clamp_id == UCLAMP_MIN ? 0 : SCHED_CAPACITY_SCALE;
 }
 
-static inline
-unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,
-				  struct task_struct *p)
-{
-	return util;
-}
-
 static inline bool uclamp_is_used(void)
 {
 	return false;
@@ -2770,6 +2722,38 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 	return false;
 }
 #endif /* CONFIG_UCLAMP_TASK */
+
+/* Predict the runqueue clamps after enqueueing p, or sample rq alone. */
+static inline struct cpu_perf_limits
+uclamp_rq_limits(struct rq *rq, struct task_struct *p)
+{
+	struct cpu_perf_limits limits = { };
+
+	if (!uclamp_is_used()) {
+		limits.max = SCHED_CAPACITY_SCALE;
+		return limits;
+	}
+
+	if (p) {
+		limits.min = uclamp_eff_value(p, UCLAMP_MIN);
+		limits.max = uclamp_eff_value(p, UCLAMP_MAX);
+		/* The first enqueue replaces the last idle task's max. */
+		if (uclamp_rq_is_idle(rq))
+			return limits;
+	}
+
+	limits.min = max(limits.min, uclamp_rq_get(rq, UCLAMP_MIN));
+	limits.max = max(limits.max, uclamp_rq_get(rq, UCLAMP_MAX));
+	return limits;
+}
+
+static inline unsigned long uclamp_rq_util_with(struct rq *rq,
+				unsigned long util, struct task_struct *p)
+{
+	if (!uclamp_is_used())
+		return util;
+	return apply_perf_limits(util, uclamp_rq_limits(rq, p));
+}
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline bool uclamp_latency_sensitive(struct task_struct *p)

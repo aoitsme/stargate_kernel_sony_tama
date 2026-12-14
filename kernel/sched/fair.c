@@ -7429,6 +7429,19 @@ static inline bool task_fits_cpu(struct task_struct *p, int cpu)
 			     uclamp_eff_value(p, UCLAMP_MAX), cpu) > 0;
 }
 
+/* Apply migration headroom to demand, then rank CPUs by clamped demand. */
+static inline bool eas_fits_cpu(struct task_struct *p, int cpu,
+				unsigned long *util)
+{
+	struct cpu_perf_limits limits = uclamp_rq_limits(cpu_rq(cpu), p);
+
+	if (util_fits_cpu(*util, limits.min, limits.max, cpu) <= 0)
+		return false;
+
+	*util = apply_perf_limits(*util, limits);
+	return true;
+}
+
 /* Keep the vendor migration thresholds for the EAS starting cluster. */
 static inline bool task_fits_max(struct task_struct *p, int cpu)
 {
@@ -8356,29 +8369,14 @@ retry:
 				most_spare_cap_cpu = i;
 			}
 
-			/*
-			 * Ensure minimum capacity to grant the required boost.
-			 * The target CPU can be already at a capacity level higher
-			 * than the one required to boost the task.
-			 */
-			new_util = max(min_util, new_util);
-
-			/*
-			 * Include minimum capacity constraint:
-			 * new_util contains the required utilization including
-			 * boost. min_capped_util also takes into account a
-			 * minimum capacity cap imposed on the CPU by external
-			 * actors.
-			 */
-			min_capped_util = max(new_util, capacity_min_of(i));
-
-			/* Include the rq-wide clamps that will be active after @p
-			 * becomes runnable; the task clamp alone is insufficient. */
-			new_util = uclamp_rq_util_with(cpu_rq(i), new_util, p);
-			min_capped_util = max(new_util, capacity_min_of(i));
-
-			if (!fits_capacity(new_util, capacity_of(i)))
+			if (IS_ENABLED(CONFIG_SCHED_TUNE))
+				new_util = max(min_util, new_util);
+			if (!eas_fits_cpu(p, i, &new_util))
 				continue;
+
+			/* Account for the external frequency floor. */
+			min_capped_util = max(new_util, capacity_min_of(i));
+			min_capped_util = min(min_capped_util, capacity_orig);
 
 			/*
 			 * Case A) Latency sensitive tasks
@@ -8846,7 +8844,7 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu,
 
 	target_cpu = prev_cpu;
 	if (next_cpu != prev_cpu) {
-		int delta = 0;
+		unsigned long prev_util;
 		struct energy_env eenv = {
 			.p              = p,
 			.util_delta     = task_util_est(p),
@@ -8864,14 +8862,19 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu,
 			},
 		};
 
-
+		/* Compare the previous CPU with the same post-wakeup clamps. */
+		if (uclamp_is_used()) {
+			prev_util = cpu_util_wake(prev_cpu, p);
+			prev_util += eenv.util_delta;
+		} else {
+			prev_util = cpu_util(prev_cpu);
 #ifdef CONFIG_SCHED_WALT
-		if (!walt_disabled && sysctl_sched_use_walt_cpu_util &&
-			p->state == TASK_WAKING)
-			delta = task_util_est(p);
+			if (!walt_disabled && sysctl_sched_use_walt_cpu_util &&
+			    p->state == TASK_WAKING)
+				prev_util += eenv.util_delta;
 #endif
-		/* Not enough spare capacity on previous cpu */
-		if (__cpu_overutilized(prev_cpu, delta)) {
+		}
+		if (!eas_fits_cpu(p, prev_cpu, &prev_util)) {
 			schedstat_inc(p->se.statistics.nr_wakeups_secb_insuff_cap);
 			schedstat_inc(this_rq()->eas_stats.secb_insuff_cap);
 			target_cpu = next_cpu;
