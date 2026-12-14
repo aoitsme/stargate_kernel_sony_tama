@@ -18,19 +18,35 @@
  */
 
 #include <linux/cpu_cooling.h>
+#include <linux/cpufreq.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
+static void db8500_policy_put(void *data)
+{
+	cpufreq_cpu_put(data);
+}
+
 static int db8500_cpufreq_cooling_probe(struct platform_device *pdev)
 {
 	struct thermal_cooling_device *cdev;
+	struct cpufreq_policy *policy;
+	int ret;
 
-	cdev = cpufreq_cooling_register(cpu_present_mask);
+	policy = cpufreq_cpu_get(0);
+	if (!policy)
+		return -EPROBE_DEFER;
+
+	ret = devm_add_action_or_reset(&pdev->dev, db8500_policy_put, policy);
+	if (ret)
+		return ret;
+
+	cdev = cpufreq_cooling_register(policy);
 	if (IS_ERR(cdev)) {
-		int ret = PTR_ERR(cdev);
+		ret = PTR_ERR(cdev);
 
 		if (ret != -EPROBE_DEFER)
 			dev_err(&pdev->dev,
