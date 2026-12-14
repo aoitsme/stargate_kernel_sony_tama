@@ -61,7 +61,7 @@ struct sugov_cpu {
 	unsigned int iowait_boost_max;
 	u64 last_update;
 
-	unsigned long bw_dl;
+	unsigned long bw_min;
 	unsigned long max;
 	unsigned int cpu;
 
@@ -181,33 +181,21 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
  * @sg_policy: schedutil policy object to compute the new frequency for.
- * @util: Current CPU utilization.
+ * @util: CPU performance request including headroom and limits.
  * @max: CPU capacity.
  *
- * If the utilization is frequency-invariant, choose the new frequency to be
- * proportional to it, that is
- *
- * next_freq = C * max_freq * util / max
- *
- * Otherwise, approximate the would-be frequency-invariant utilization by
- * util_raw * (curr_freq / max_freq) which leads to
- *
- * next_freq = C * curr_freq * util_raw / max
- *
- * Take C = 1.25 for the frequency tipping point at (util / max) = 0.8.
- *
- * The lowest driver-supported frequency which is equal or greater than the raw
- * next_freq (as calculated above) is returned, subject to policy min/max and
- * cpufreq driver limitations.
+ * Resolve the request to a driver-supported frequency within policy limits.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				  unsigned long util, unsigned long max)
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
-	unsigned int freq = arch_scale_freq_invariant() ?
-				policy->cpuinfo.max_freq : policy->cur;
+	unsigned int freq = policy->cpuinfo.max_freq;
 
-	freq = (freq + (freq >> 2)) * util / max;
+	/* Non-invariant utilization must be able to request a higher OPP. */
+	if (!arch_scale_freq_invariant())
+		freq = map_util_perf(policy->cur);
+	freq = map_util_freq(util, freq, max);
 	trace_sugov_next_freq(policy->cpu, util, max, freq);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
@@ -249,58 +237,15 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu,
 static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
-	unsigned long util, irq, max, boost;
+	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
+	unsigned long util, boost;
 
-	sg_cpu->max = max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
-	sg_cpu->bw_dl = cpu_bw_dl(rq);
-	boost = sugov_iowait_apply(sg_cpu, max);
+	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
+	boost = sugov_iowait_apply(sg_cpu, sg_cpu->max);
+	util = effective_cpu_util(rq, cpu_util_cfs(rq), sg_cpu->max, &limits);
+	sg_cpu->bw_min = limits.min;
 
-	irq = cpu_util_irq(rq);
-
-	if (unlikely(irq >= max))
-		return max;
-
-	/* Sum rq utilization */
-	util = cpu_util_cfs(rq);
-	util += cpu_util_rt(rq);
-	util = max(util, boost);
-
-#ifdef CONFIG_UCLAMP_TASK
-	util = uclamp_rq_util_with(rq, util, NULL);
-#endif
-
-	/*
-	 * Interrupt time is not seen by RQS utilization so we can compare
-	 * them with the CPU capacity
-	 */
-	if ((util + cpu_util_dl(rq)) >= max)
-		return max;
-
-	/*
-	 * As there is still idle time on the CPU, we need to compute the
-	 * utilization level of the CPU.
-	 *
-	 * Bandwidth required by DEADLINE must always be granted while, for
-	 * FAIR and RT, we use blocked utilization of IDLE CPUs as a mechanism
-	 * to gracefully reduce the frequency when no tasks show up for longer
-	 * periods of time.
-	 *
-	 * Ideally we would like to set util_dl as min/guaranteed freq and
-	 * util_cfs + util_dl as requested freq. However, cpufreq is not yet
-	 * ready for such an interface. So, we only do the latter for now.
-	 */
-
-	/* Weight RQS utilization to normal context window */
-	util *= (max - irq);
-	util /= max;
-
-	/* Add interrupt utilization */
-	util += irq;
-
-	/* Add DL bandwidth requirement */
-	util += sg_cpu->bw_dl;
-
-	return min(max, util);
+	return sugov_effective_cpu_perf(max(util, boost), limits);
 }
 
 static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
@@ -351,13 +296,13 @@ static inline bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu) { return false; }
 #endif /* CONFIG_NO_HZ_COMMON */
 
 /*
- * Make sugov_should_update_freq() ignore the rate limit when DL
- * has increased the utilization.
+ * Recompute immediately when DL bandwidth exceeds the last CPU floor.
  */
 static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu,
 				       struct sugov_policy *sg_policy)
 {
-	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
+	if (sg_cpu->bw_min < sg_cpu->max &&
+	    cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_min)
 		sg_policy->limits_changed = true;
 }
 
@@ -890,6 +835,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 
 		memset(sg_cpu, 0, sizeof(*sg_cpu));
 		sg_cpu->cpu = cpu;
+		sg_cpu->max = arch_scale_cpu_capacity(NULL, cpu);
 		sg_cpu->sg_policy = sg_policy;
 		sg_cpu->iowait_boost_max = policy->cpuinfo.max_freq;
 	}
