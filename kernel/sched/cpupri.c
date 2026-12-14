@@ -74,7 +74,7 @@ drop_nopreempt_cpus(struct cpumask *lowest_mask)
 }
 
 /**
- * cpupri_find - find the best (lowest-pri) CPU in the system
+ * __cpupri_find - find the best (lowest-pri) CPU in the system
  * @cp: The cpupri context
  * @p: The task
  * @lowest_mask: A mask to fill in with selected CPUs (or NULL)
@@ -90,9 +90,9 @@ drop_nopreempt_cpus(struct cpumask *lowest_mask)
  *
  * Return: (int)bool - CPUs were found
  */
-int cpupri_find(struct cpupri *cp, struct task_struct *p,
-		struct cpumask *lowest_mask,
-		bool (*fitness_fn)(struct task_struct *p, int cpu))
+static inline int __cpupri_find(struct cpupri *cp, struct task_struct *p,
+				struct cpumask *lowest_mask,
+				bool (*fitness_fn)(struct task_struct *, int))
 {
 	int idx = 0;
 	int task_pri = convert_prio(p->prio);
@@ -180,6 +180,26 @@ retry:
 		goto retry;
 	}
 	return 0;
+}
+
+int cpupri_find(struct cpupri *cp, struct task_struct *p,
+		struct cpumask *lowest_mask)
+{
+	return __cpupri_find(cp, p, lowest_mask, NULL);
+}
+
+int cpupri_find_fitness(struct cpupri *cp, struct task_struct *p,
+			struct cpumask *lowest_mask,
+			bool (*fitness_fn)(struct task_struct *p, int cpu))
+{
+	if (__cpupri_find(cp, p, lowest_mask, fitness_fn))
+		return 1;
+
+	/*
+	 * RT priority takes precedence over capacity. Search again since
+	 * the eligible CPUs may have changed during the first pass.
+	 */
+	return cpupri_find(cp, p, lowest_mask);
 }
 
 /**
