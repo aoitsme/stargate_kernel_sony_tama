@@ -87,8 +87,8 @@ int em_register_perf_domain(cpumask_t *span, unsigned int nr_states,
 /**
  * em_pd_energy() - Estimates the energy consumed by the CPUs of a perf. domain
  * @pd		: performance domain for which energy has to be estimated
- * @max_util	: highest utilization among CPUs of the domain
- * @sum_util	: sum of the utilization of all CPUs in the domain
+ * @max_util	: highest performance request including headroom and clamps
+ * @sum_util	: total busy time before applying performance hints
  *
  * Return: the sum of the energy consumed by the CPUs of the domain assuming
  * a capacity state satisfying the max utilization of the domain.
@@ -101,9 +101,8 @@ static inline unsigned long em_pd_energy(struct em_perf_domain *pd,
 	int i, cpu;
 
 	/*
-	 * In order to predict the capacity state, map the utilization of the
-	 * most utilized CPU of the performance domain to a requested frequency,
-	 * like schedutil.
+	 * The caller has already applied the governor's headroom and limits.
+	 * Only convert the resulting capacity request to a frequency here.
 	 */
 	cpu = cpumask_first(to_cpumask(pd->cpus));
 	scale_cpu = arch_scale_cpu_capacity(NULL, cpu);

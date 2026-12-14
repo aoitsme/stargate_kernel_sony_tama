@@ -2747,14 +2747,6 @@ uclamp_rq_limits(struct rq *rq, struct task_struct *p)
 	return limits;
 }
 
-static inline unsigned long uclamp_rq_util_with(struct rq *rq,
-				unsigned long util, struct task_struct *p)
-{
-	if (!uclamp_is_used())
-		return util;
-	return apply_perf_limits(util, uclamp_rq_limits(rq, p));
-}
-
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
 {
@@ -3425,5 +3417,40 @@ static inline unsigned long cpu_util_cfs(struct rq *rq)
 			     READ_ONCE(rq->cfs.avg.util_est.enqueued));
 
 	return util;
+}
+
+/*
+ * Return busy time independently of the performance requested by tasks.
+ * When supplied, @limits contains the current or predicted rq clamps.
+ * IRQ pressure and reserved DL bandwidth take priority over a soft cap.
+ */
+static inline unsigned long
+effective_cpu_util(struct rq *rq, unsigned long util_cfs,
+		   unsigned long capacity, struct cpu_perf_limits *limits)
+{
+	unsigned long irq = cpu_util_irq(rq);
+	unsigned long util;
+
+	if (limits) {
+		unsigned long floor = irq + cpu_bw_dl(rq);
+
+		limits->min = min(capacity, max(limits->min, floor));
+		limits->max = min(capacity, limits->max);
+	}
+
+	/* The task clock excludes IRQ time. Scale the load to the time left. */
+	util = util_cfs + cpu_util_rt(rq) + cpu_util_dl(rq);
+	if (unlikely(irq >= capacity || util >= capacity))
+		return capacity;
+	if (irq)
+		util = irq + util * (capacity - irq) / capacity;
+
+	return util;
+}
+
+static inline unsigned long
+sugov_effective_cpu_perf(unsigned long util, struct cpu_perf_limits limits)
+{
+	return apply_perf_limits(map_util_perf(util), limits);
 }
 #endif /* CONFIG_SMP */
