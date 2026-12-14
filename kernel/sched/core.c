@@ -923,7 +923,7 @@ static void uclamp_sync_util_min_rt_default(void)
 	 * copy_process()			sysctl_uclamp
 	 *					  uclamp_min_rt = X;
 	 *   write_lock(&tasklist_lock)		  read_lock(&tasklist_lock)
-	 *   // link thread			  smp_mb__after_spinlock()
+	 *   // link thread			  smp_mb()
 	 *   write_unlock(&tasklist_lock)	  read_unlock(&tasklist_lock);
 	 *   sched_post_fork()			  for_each_process_thread()
 	 *     __uclamp_sync_rt()		    __uclamp_sync_rt()
@@ -933,7 +933,7 @@ static void uclamp_sync_util_min_rt_default(void)
 	 * task.
 	 */
 	read_lock(&tasklist_lock);
-	smp_mb__before_spinlock();
+	smp_mb();
 	read_unlock(&tasklist_lock);
 
 	rcu_read_lock();
@@ -10294,11 +10294,15 @@ static void cpu_util_update_eff(struct cgroup_subsys_state *css, bool force)
 		for_each_clamp_id(clamp_id) {
 			/* Assume effective clamps matches requested clamps */
 			eff[clamp_id] = css_tg(css)->uclamp_req[clamp_id].value;
-			/* Cap effective clamps with parent's effective clamps */
-			if (uc_parent &&
-			    eff[clamp_id] > uc_parent[clamp_id].value) {
-				eff[clamp_id] = uc_parent[clamp_id].value;
-			}
+			/*
+			 * Root tasks have their own floor. For its children the
+			 * ceiling on requested floors is sched_util_clamp_min,
+			 * as on kernels without a writable root cpu.uclamp.min.
+			 */
+			if (uc_parent && (clamp_id != UCLAMP_MIN ||
+					  uc_parent != root_task_group.uclamp))
+				eff[clamp_id] = min_t(unsigned int, eff[clamp_id],
+						      uc_parent[clamp_id].value);
 			/* Cap group clamps with the system defaults */
 			if (eff[clamp_id] > uclamp_default[clamp_id].value)
 				eff[clamp_id] = uclamp_default[clamp_id].value;
@@ -10322,7 +10326,7 @@ static void cpu_util_update_eff(struct cgroup_subsys_state *css, bool force)
 		}
 
 		/* Immediately update descendants RUNNABLE tasks */
-		if (clamps)
+		if (clamps || force)
 			uclamp_update_active_tasks(css);
 	}
 }
