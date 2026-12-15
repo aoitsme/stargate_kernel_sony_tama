@@ -3222,7 +3222,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long next, struct vm_area
 	struct pglist_data *pgdat = lruvec_pgdat(priv->lruvec);
 	int old_gen, new_gen = lru_gen_from_seq(priv->max_seq);
 
-	VM_BUG_ON(pud_trans_huge(*pud) || pud_devmap(*pud));
+	VM_BUG_ON(pud_bad(*pud));
 
 	/* try to batch at most 1+MIN_LRU_BATCH+1 entries */
 	if (*start == -1) {
@@ -3411,7 +3411,8 @@ restart:
 
 		next = pud_addr_end(addr, end);
 
-		if (!pud_present(val) || WARN_ON_ONCE(pud_trans_huge(val) || pud_devmap(val)))
+		/* Only descend through table entries, never through a PUD leaf. */
+		if (!pud_present(val) || pud_bad(val))
 			continue;
 
 		walk_pmd_range(&val, addr, next, walk);
@@ -4476,7 +4477,7 @@ static void lru_gen_change_state(bool enable)
 	struct mem_cgroup *memcg;
 
 	cgroup_lock();
-	cpus_read_lock();
+	get_online_cpus();
 	get_online_mems();
 	mutex_lock(&state_mutex);
 
@@ -4484,9 +4485,9 @@ static void lru_gen_change_state(bool enable)
 		goto unlock;
 
 	if (enable)
-		static_branch_enable_cpuslocked(&lru_gen_caps[LRU_GEN_CORE]);
+		static_branch_enable(&lru_gen_caps[LRU_GEN_CORE]);
 	else
-		static_branch_disable_cpuslocked(&lru_gen_caps[LRU_GEN_CORE]);
+		static_branch_disable(&lru_gen_caps[LRU_GEN_CORE]);
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
@@ -4525,7 +4526,7 @@ static void lru_gen_change_state(bool enable)
 unlock:
 	mutex_unlock(&state_mutex);
 	put_online_mems();
-	cpus_read_unlock();
+	put_online_cpus();
 	cgroup_unlock();
 }
 
