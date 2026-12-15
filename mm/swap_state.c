@@ -101,7 +101,7 @@ int __add_to_swap_cache(struct page *page, swp_entry_t entry, void **shadowp)
 		shadow = radix_tree_deref_slot_protected(slot, &address_space->tree_lock);
 		VM_BUG_ON(!radix_tree_exceptional_entry(shadow));
 		radix_tree_replace_slot(slot, page);
-		address_space->nrshadows--;
+		address_space->nrexceptional--;
 		error = 0;
 	} else {
 		error = radix_tree_insert(&address_space->page_tree,
@@ -166,7 +166,7 @@ void __delete_from_swap_cache(struct page *page, void *shadow)
 		VM_BUG_ON(!radix_tree_exceptional_entry(shadow));
 		VM_BUG_ON(!slot || *slot != page);
 		radix_tree_replace_slot(slot, shadow);
-		address_space->nrshadows++;
+		address_space->nrexceptional++;
 	} else {
 		radix_tree_delete(&address_space->page_tree, swp_offset(entry));
 	}
@@ -184,13 +184,13 @@ void clear_shadow_from_swap_cache(swp_entry_t entry)
 	unsigned long index = swp_offset(entry);
 	unsigned long flags;
 
-	if (!READ_ONCE(mapping->nrshadows))
+	if (!READ_ONCE(mapping->nrexceptional))
 		return;
 
 	spin_lock_irqsave(&mapping->tree_lock, flags);
 	if (radix_tree_exceptional_entry(radix_tree_lookup(&mapping->page_tree, index))) {
 		radix_tree_delete(&mapping->page_tree, index);
-		mapping->nrshadows--;
+		mapping->nrexceptional--;
 	}
 	spin_unlock_irqrestore(&mapping->tree_lock, flags);
 }
