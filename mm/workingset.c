@@ -4,6 +4,7 @@
  * Copyright (C) 2013 Red Hat, Inc., Johannes Weiner
  */
 
+#include <linux/mm.h>
 #include <linux/memcontrol.h>
 #include <linux/mm_inline.h>
 #include <linux/writeback.h>
@@ -12,7 +13,6 @@
 #include <linux/module.h>
 #include <linux/swap.h>
 #include <linux/fs.h>
-#include <linux/mm.h>
 
 /*
  *		Double CLOCK lists
