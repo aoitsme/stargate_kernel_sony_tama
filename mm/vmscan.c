@@ -3317,7 +3317,7 @@ static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
 	unsigned long pos = -1;
 	struct lru_gen_mm_walk *priv = walk->private;
 
-	VM_BUG_ON(pud_trans_huge(*pud) || pud_devmap(*pud));
+	VM_BUG_ON(pud_bad(*pud));
 
 	/*
 	 * Finish an entire PMD in two passes: the first only reaches to PTE
