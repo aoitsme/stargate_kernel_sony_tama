@@ -784,8 +784,22 @@ unsigned int sysctl_sched_uclamp_util_min = SCHED_CAPACITY_SCALE;
 /* Max allowed maximum utilization */
 unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
 
-/* Initial floor for RT tasks without an explicit UCLAMP_MIN request. */
-unsigned int sysctl_sched_uclamp_util_min_rt_default;
+/*
+ * By default RT tasks run at the maximum performance point/capacity of the
+ * system. Uclamp enforces this by always setting UCLAMP_MIN of RT tasks to
+ * SCHED_CAPACITY_SCALE.
+ *
+ * This knob allows admins to change the default behavior when uclamp is being
+ * used. In battery powered devices, particularly, running at the maximum
+ * capacity and frequency will increase energy consumption and shorten the
+ * battery life.
+ *
+ * This knob only affects RT tasks that their uclamp_se->user_defined == false.
+ *
+ * This knob will not override the system default sched_util_clamp_min defined
+ * above.
+ */
+unsigned int sysctl_sched_uclamp_util_min_rt_default = 0;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -10160,11 +10174,26 @@ static void uclamp_assist(struct cgroup_subsys_state *css)
 		unsigned int min_pct, max_pct;
 		bool latency_sensitive;
 	} profiles[] = {
-		{ "top-app",           0, 100, true  },
-		{ "foreground",        0,  80, false },
-		{ "dex2oat",           0,  30, false },
-		{ "background",        0,  30, false },
-		{ "system-background", 0,  50, false },
+		/*
+		 * Values are percentages as in that init file; groups without clamp
+		 * settings there retain their scheduler defaults.
+		 *
+		 * top-app carries a small min boost to cut the frequency ramp-up
+		 * at app launch (darkhz/uclamp and android-kernel-tweaker use
+		 * ~10-12% there). nnapi-hal keeps latency_sensitive but drops the
+		 * min boost: AOSP init.rc only writes cpu.uclamp.min 1 for it.
+		 * camera-daemon keeps a moderate floor, in line with Sony stock
+		 * schedtune.boost for the same group instead of a hard 70% pin.
+		 */
+		{ "top-app",              10, 100, true  },
+		{ "foreground",           0,  80, true  },
+		{ "foreground_window",    0,  80, true  },
+		{ "camera-daemon",       30, 100, true  },
+		{ "nnapi-hal",            0, 100, true  },
+		{ "rt",                   0, 100, true  },
+		{ "dex2oat",              0,  60, false },
+		{ "background",           0,  50, false },
+		{ "system-background",    0,  50, false },
 	};
 	struct task_group *tg = css_tg(css);
 	char name[32];
