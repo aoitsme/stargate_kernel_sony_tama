@@ -1118,6 +1118,7 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 #define raw_rq()		raw_cpu_ptr(&runqueues)
 
 extern void update_rq_clock(struct rq *rq);
+extern void set_load_weight(struct task_struct *p, bool update_load);
 
 static inline u64 __rq_clock_broken(struct rq *rq)
 {

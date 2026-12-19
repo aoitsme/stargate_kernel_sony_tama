@@ -1147,7 +1147,8 @@ static struct sched_entity *__pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 	 * Once selected, run a task until it either becomes non-eligible or
 	 * until it gets a new slice. See the HACK in set_next_entity().
 	 */
-	if (sched_feat(RUN_TO_PARITY) && curr && curr->vlag == curr->deadline)
+	if (protect && sched_feat(RUN_TO_PARITY) && curr &&
+	    curr->vlag == curr->deadline)
 #ifdef CONFIG_SCHED_BORE
 		if (!static_branch_likely(&sched_bore_key) ||
 		    ((static_branch_likely(&sched_burst_protect_slice_cond_key) ||
@@ -9403,10 +9404,13 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	update_curr(cfs_rq);
 
 #ifdef CONFIG_SCHED_BORE
-	if (do_preempt_weight(cfs_rq, pse, se)) {
-		goto preempt;
+	{
+		bool protect = !do_preempt_weight(cfs_rq, pse, se);
+
+		if (__pick_eevdf(cfs_rq, protect) == pse)
+			goto preempt;
 	}
-#endif
+#else
 
 	/*
 	 * If @p has a shorter slice than current and @p is eligible, override
@@ -9459,6 +9463,7 @@ pick:
 
 	if (sched_feat(RUN_TO_PARITY))
 		update_protect_slice(cfs_rq, se);
+#endif
 
 	return;
 
@@ -13115,6 +13120,7 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 	attach_task_cfs_rq(p);
 #ifdef CONFIG_SCHED_BORE
 	reset_task_bore(p);
+	set_load_weight(p, true);
 #endif
 
 	if (task_on_rq_queued(p)) {
