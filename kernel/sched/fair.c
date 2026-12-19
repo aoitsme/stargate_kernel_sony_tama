@@ -1194,7 +1194,16 @@ static struct sched_entity *__pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 		node = node->rb_right;
 	}
 found:
-	if (!best || (curr && entity_before(curr, best)))
+	/*
+	 * Eligibility is based on a weighted average and can temporarily leave
+	 * no entity selected while lag, delayed dequeue, or a reweight update is
+	 * being applied. Keep the runqueue making progress in that case; the
+	 * first tree entity is the least surprising fallback and delayed entities
+	 * are handled by pick_next_entity().
+	 */
+	if (!best)
+		best = curr ?: se;
+	else if (curr && entity_before(curr, best))
 		best = curr;
 
 	return best;
@@ -4908,6 +4917,9 @@ static struct sched_entity *
 pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq)
 {
 	struct sched_entity *se = pick_eevdf(cfs_rq);
+
+	if (unlikely(!se))
+		return NULL;
 
 	if (se->sched_delayed) {
 		dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
