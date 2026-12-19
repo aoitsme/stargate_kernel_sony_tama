@@ -96,6 +96,10 @@
 
 #include "pelt.h"
 
+#ifdef CONFIG_SCHED_BORE
+#include <linux/sched/bore.h>
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/sched.h>
 #include "walt.h"
@@ -744,7 +748,11 @@ int tg_nop(struct task_group *tg, void *data)
 
 static void set_load_weight(struct task_struct *p, bool update_load)
 {
+#ifdef CONFIG_SCHED_BORE
+	int prio = effective_prio_bore(p);
+#else
 	int prio = p->static_prio - MAX_RT_PRIO;
+#endif
 	struct load_weight lw;
 
 	if (idle_policy(p->policy)) {
@@ -3035,6 +3043,10 @@ void __dl_clear_params(struct task_struct *p)
  */
 static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
+#ifdef CONFIG_SCHED_BORE
+	reset_task_bore(p);
+#endif
+
 	p->on_rq			= 0;
 
 	p->se.on_rq			= 0;
@@ -3272,6 +3284,11 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 		p->sched_class = &fair_sched_class;
 	}
 
+#ifdef CONFIG_SCHED_BORE
+	/* Inherit before initializing PELT and placing the child in EEVDF. */
+	task_fork_bore(p, current, clone_flags, ktime_get_ns());
+	set_load_weight(p, false);
+#endif
 	init_entity_runnable_average(&p->se);
 
 	/*
@@ -9196,6 +9213,10 @@ void __init sched_init(void)
 {
 	int i, j;
 	unsigned long alloc_size = 0, ptr;
+
+#ifdef CONFIG_SCHED_BORE
+	sched_init_bore();
+#endif
 
 	for (i = 0; i < WAIT_TABLE_SIZE; i++)
 		init_waitqueue_head(bit_wait_table + i);

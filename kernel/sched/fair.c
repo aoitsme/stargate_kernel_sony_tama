@@ -40,6 +40,10 @@
 #include "walt.h"
 #include <trace/events/sched.h>
 
+#ifdef CONFIG_SCHED_BORE
+#include <linux/sched/bore.h>
+#endif
+
 #ifdef CONFIG_SCHED_WALT
 
 static inline bool task_fits_max(struct task_struct *p, int cpu);
@@ -91,14 +95,25 @@ unsigned int sysctl_sched_use_walt_task_util = 1;
  * SCHED_TUNABLESCALING_LINEAR - scaled linear, *ncpus
  */
 enum sched_tunable_scaling sysctl_sched_tunable_scaling
+#ifdef CONFIG_SCHED_BORE
+	= SCHED_TUNABLESCALING_NONE;
+#else
 	= SCHED_TUNABLESCALING_LOG;
+#endif
 
 /*
  * Minimal preemption granularity for CPU-bound tasks:
  * (default: 3 msec * (1 + ilog(ncpus)), units: nanoseconds)
  */
+#ifdef CONFIG_SCHED_BORE
+static const unsigned int nsecs_per_tick = NSEC_PER_SEC / HZ;
+unsigned int sysctl_sched_min_base_slice = CONFIG_MIN_BASE_SLICE_NS;
+unsigned int sysctl_sched_base_slice = NSEC_PER_SEC / HZ;
+static unsigned int normalized_sysctl_sched_base_slice = NSEC_PER_SEC / HZ;
+#else
 unsigned int sysctl_sched_base_slice			= 3000000ULL;
 static unsigned int normalized_sysctl_sched_base_slice	= 3000000ULL;
+#endif
 
 const_debug unsigned int sysctl_sched_migration_cost = 500000UL;
 
@@ -178,6 +193,19 @@ static inline void update_load_set(struct load_weight *lw, unsigned long w)
  *
  * This idea comes from the SD scheduler of Con Kolivas:
  */
+#ifdef CONFIG_SCHED_BORE
+static void update_sysctl(void)
+{
+	sysctl_sched_base_slice = nsecs_per_tick *
+		max(1U, DIV_ROUND_UP(sysctl_sched_min_base_slice, nsecs_per_tick));
+	normalized_sysctl_sched_base_slice = sysctl_sched_base_slice;
+}
+
+void sched_update_min_base_slice(void)
+{
+	update_sysctl();
+}
+#else
 static unsigned int get_update_sysctl_factor(void)
 {
 	unsigned int cpus = min_t(unsigned int, num_online_cpus(), 8);
@@ -208,6 +236,7 @@ static void update_sysctl(void)
 	SET_SYSCTL(sched_base_slice);
 #undef SET_SYSCTL
 }
+#endif
 
 void sched_init_granularity(void)
 {
@@ -812,6 +841,10 @@ static s64 entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se, u64 avrunt
 
 	vlag = avruntime - se->vruntime;
 	limit = calc_delta_fair(max_slice, se);
+#ifdef CONFIG_SCHED_BORE
+	if (static_branch_likely(&sched_bore_key))
+		limit >>= 1;
+#endif
 
 	return clamp(vlag, -limit, limit);
 }
@@ -1110,6 +1143,21 @@ static struct sched_entity *__pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 	if (curr && protect && protect_slice(curr))
 		return curr;
 
+	/*
+	 * Once selected, run a task until it either becomes non-eligible or
+	 * until it gets a new slice. See the HACK in set_next_entity().
+	 */
+	if (sched_feat(RUN_TO_PARITY) && curr && curr->vlag == curr->deadline)
+#ifdef CONFIG_SCHED_BORE
+		if (!static_branch_likely(&sched_bore_key) ||
+		    ((static_branch_likely(&sched_burst_protect_slice_cond_key) ||
+		      static_branch_unlikely(&sched_burst_protect_slice_prefer_key)) &&
+		     (!entity_is_task(curr) || !task_of(curr)->bore.futex_waiting)))
+			return curr;
+#else
+		return curr;
+#endif
+
 	/* Pick the leftmost entity if it's eligible */
 	if (se && entity_eligible(cfs_rq, se)) {
 		best = se;
@@ -1171,6 +1219,7 @@ struct sched_entity *__pick_last_entity(struct cfs_rq *cfs_rq)
  * Scheduling class statistics methods:
  */
 
+#ifndef CONFIG_SCHED_BORE
 int sched_proc_update_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp,
 		loff_t *ppos)
@@ -1188,9 +1237,36 @@ int sched_proc_update_handler(struct ctl_table *table, int write,
 
 	return 0;
 }
+#else
+int sched_proc_update_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (!ret && write)
+		sched_update_min_base_slice();
+	return ret;
+}
+#endif
 #endif
 
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
+
+#ifdef CONFIG_SCHED_BORE
+static bool do_preempt_weight(struct cfs_rq *cfs_rq,
+			      struct sched_entity *pse, struct sched_entity *se)
+{
+	if (!static_branch_likely(&sched_bore_key) ||
+	    !static_branch_likely(&sched_burst_protect_slice_cond_key))
+		return false;
+	if (static_branch_unlikely(&sched_burst_protect_slice_prefer_key) ?
+	    pse->load.weight <= se->load.weight : pse->load.weight < se->load.weight)
+		return false;
+	if (!entity_eligible(cfs_rq, pse))
+		return false;
+	return entity_before(pse, se) || !entity_eligible(cfs_rq, se);
+}
+#endif
 
 /*
  * XXX: strictly: vd_i += N*r_i/w_i such that: vd_i > ve_i
@@ -1353,6 +1429,9 @@ static void update_curr(struct cfs_rq *cfs_rq)
 	if (entity_is_task(curr)) {
 		struct task_struct *curtask = task_of(curr);
 
+#ifdef CONFIG_SCHED_BORE
+		update_curr_bore(curtask, delta_exec);
+#endif
 		trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
 		cpuacct_charge(curtask, delta_exec);
 		account_group_exec_runtime(curtask, delta_exec);
@@ -4531,6 +4610,14 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		return;
 	}
 
+#ifdef CONFIG_SCHED_BORE
+	if (static_branch_likely(&sched_bore_key) && entity_is_task(se) &&
+	    task_of(se)->bore.futex_waiting)
+		vslice = 0;
+	else if (static_branch_likely(&sched_bore_key))
+		vslice >>= !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP));
+	else
+#endif
 	/*
 	 * When joining the competition; the exisiting tasks will be,
 	 * on average, halfway through their slice, as such start tasks
@@ -4543,6 +4630,16 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 * EEVDF: vd_i = ve_i + r_i/w_i
 	 */
 	se->deadline = se->vruntime + vslice;
+#ifdef CONFIG_SCHED_BORE
+	if (static_branch_likely(&sched_bore_key) &&
+	    static_branch_unlikely(&sched_credit_key) &&
+	    entity_is_task(se) && (flags & ENQUEUE_WAKEUP)) {
+		u64 credit = calc_delta_fair(bore_credit_ns(task_of(se)), se);
+
+		if (credit && (s64)(se->deadline - se->vruntime) > (s64)credit)
+			se->deadline -= credit;
+	}
+#endif
 }
 
 static void check_enqueue_throttle(struct cfs_rq *cfs_rq);
@@ -5914,6 +6011,11 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int idle_h_nr_running = idle_policy(p->policy);
 	u64 slice = 0;
 
+#ifdef CONFIG_SCHED_BORE
+	if (static_branch_likely(&sched_bore_key) && (flags & ENQUEUE_WAKEUP_NEW))
+		flags |= ENQUEUE_INITIAL;
+#endif
+
 #ifdef CONFIG_SCHED_WALT
 	p->misfit = !task_fits_max(p, rq->cpu);
 #endif
@@ -6049,6 +6151,16 @@ static int dequeue_entities(struct rq *rq, struct sched_entity *se, int flags)
 		if (task_sleep || task_delayed || !se->sched_delayed)
 			h_nr_runnable = 1;
 	}
+
+#ifdef CONFIG_SCHED_BORE
+	if (task_sleep && p) {
+		cfs_rq = cfs_rq_of(se);
+		if (cfs_rq->curr == se)
+			update_curr(cfs_rq);
+		bore_note_sleep(p, rq_clock(rq));
+		restart_burst_bore(p);
+	}
+#endif
 
 	for_each_sched_entity(se) {
 		cfs_rq = cfs_rq_of(se);
@@ -9290,6 +9402,12 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	cfs_rq = cfs_rq_of(se);
 	update_curr(cfs_rq);
 
+#ifdef CONFIG_SCHED_BORE
+	if (do_preempt_weight(cfs_rq, pse, se)) {
+		goto preempt;
+	}
+#endif
+
 	/*
 	 * If @p has a shorter slice than current and @p is eligible, override
 	 * current's slice protection in order to allow preemption.
@@ -9483,16 +9601,24 @@ static void yield_task_fair(struct rq *rq)
 	/*
 	 * Are we the only task in the tree?
 	 */
+#ifndef CONFIG_SCHED_BORE
 	if (unlikely(rq->nr_running == 1))
 		return;
 
 	clear_buddies(cfs_rq, se);
+#endif
 
 	update_rq_clock(rq);
 	/*
 	 * Update run-time statistics of the 'current'.
 	 */
 	update_curr(cfs_rq);
+#ifdef CONFIG_SCHED_BORE
+	restart_burst_rescale_deadline_bore(curr);
+	if (unlikely(rq->nr_running == 1))
+		return;
+	clear_buddies(cfs_rq, se);
+#endif
 	/*
 	 * Tell update_rq_clock() that we've just updated,
 	 * so we don't do microscopic update in schedule()
@@ -12987,6 +13113,9 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 static void switched_to_fair(struct rq *rq, struct task_struct *p)
 {
 	attach_task_cfs_rq(p);
+#ifdef CONFIG_SCHED_BORE
+	reset_task_bore(p);
+#endif
 
 	if (task_on_rq_queued(p)) {
 		/*
