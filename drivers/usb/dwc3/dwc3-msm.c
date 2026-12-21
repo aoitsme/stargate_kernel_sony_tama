@@ -3948,8 +3948,11 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	mdwc->irq_to_affin = platform_get_irq(mdwc->dwc3, 0);
 	mdwc->dwc3_cpu_notifier.notifier_call = dwc3_cpu_notifier_cb;
 
-	if (cpu_to_affin)
+	if (cpu_to_affin && mdwc->irq_to_affin >= 0) {
+		/* The CPU hotplug notifier owns this IRQ's affinity. */
+		irq_set_status_flags(mdwc->irq_to_affin, IRQ_NO_BALANCING);
 		register_cpu_notifier(&mdwc->dwc3_cpu_notifier);
+	}
 
 	ret = of_property_read_u32(node, "qcom,num-gsi-evt-buffs",
 				&mdwc->num_gsi_event_buffers);
