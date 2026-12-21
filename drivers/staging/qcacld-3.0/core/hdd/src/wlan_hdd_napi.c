@@ -115,9 +115,12 @@ int hdd_napi_create(void)
 		goto exit;
 	}
 
-	feature_flags = QCA_NAPI_FEATURE_CPU_CORRECTION |
-		QCA_NAPI_FEATURE_IRQ_BLACKLISTING |
+	feature_flags = QCA_NAPI_FEATURE_IRQ_BLACKLISTING |
 		QCA_NAPI_FEATURE_CORE_CTL_BOOST;
+/* CPU correction can pin an IRQ back after SBalance moves it. */
+#ifndef CONFIG_IRQ_SBALANCE
+	feature_flags |= QCA_NAPI_FEATURE_CPU_CORRECTION;
+#endif
 
 	rc = hif_napi_create(hif_ctx, hdd_napi_poll,
 			     QCA_NAPI_BUDGET,
