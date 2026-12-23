@@ -31,6 +31,7 @@
 #include <linux/firmware.h>
 #include <linux/time.h>
 #include <linux/fs.h>
+#include <linux/slab.h>
 
 #include "siw_touch.h"
 #include "siw_touch_hal.h"
@@ -2619,7 +2620,7 @@ static int prd_print_os_rawdata(struct siw_hal_prd_data *prd, u8 type)
 	int os_buf_size = ctrl->m2_row_col_buf_size;
 	int col_size = 0;
 	char *log_buf = prd->log_buf;
-	u16 short_temp_buf[os_buf_size];
+	u16 *short_temp_buf = NULL;
 
 	memset(prd->buf_write, 0, PRD_BUF_SIZE);
 
@@ -2653,7 +2654,17 @@ static int prd_print_os_rawdata(struct siw_hal_prd_data *prd, u8 type)
 	 * short data replace algorithm
 	 */
 	if(type == SHORT_NODE_TEST) {
-		memcpy(short_temp_buf, os_buf, sizeof(short_temp_buf));
+		if (os_buf_size <= 0)
+			return -EINVAL;
+
+		short_temp_buf = kmalloc_array(os_buf_size,
+					       sizeof(*short_temp_buf),
+					       GFP_KERNEL);
+		if (!short_temp_buf)
+			return -ENOMEM;
+
+		memcpy(short_temp_buf, os_buf,
+		       os_buf_size * sizeof(*short_temp_buf));
 		memset(os_buf, 0, os_buf_size);
 
 		for (i = 0; i < col_size; i++) {
@@ -2684,6 +2695,7 @@ static int prd_print_os_rawdata(struct siw_hal_prd_data *prd, u8 type)
 	size += siw_prd_buf_snprintf(prd->buf_write, size, "\n");
 	prd_write_file(prd, prd->buf_write, TIME_INFO_SKIP);
 	memset(prd->buf_write, 0, size);
+	kfree(short_temp_buf);
 
 	return size;
 }
