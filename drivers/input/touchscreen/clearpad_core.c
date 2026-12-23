@@ -1987,8 +1987,7 @@ end:
 static int clearpad_set_cover_status(struct clearpad_t *this)
 {
 	int rc = 0;
-	size_t buf_size = 3;
-	u8 buf[buf_size];
+	u8 buf[3];
 
 	if (!clearpad_is_valid_function(this, SYN_F12_2D) &&
 	    !clearpad_is_valid_function(this, SYN_F51_CUSTOM) &&
@@ -2042,7 +2041,7 @@ static int clearpad_set_cover_status(struct clearpad_t *this)
 	case SYN_CHIP_4353:
 		/* F12_2D_CTRL23_02: Report As Finger */
 		rc = clearpad_get_block(SYNA(this, F12_2D, CTRL, 23), buf,
-					buf_size);
+					sizeof(buf));
 		if (rc)
 			goto end;
 
@@ -2050,7 +2049,7 @@ static int clearpad_set_cover_status(struct clearpad_t *this)
 			REPORT_AS_FINGER_GLOVED_FINGER,
 			this->cover.status ? 1 : 0);
 		rc = clearpad_put_block(SYNA(this, F12_2D, CTRL, 23), buf,
-					buf_size);
+					sizeof(buf));
 		if (rc)
 			goto end;
 		break;
@@ -2488,7 +2487,7 @@ static int clearpad_query_regs(struct clearpad_t *this,
 	/* size of register structure: 1 or 3 bytes */
 	const int max_size_bytes = 3;
 
-	u8 buffer[max_size_bytes + max_size_presence];
+	u8 buffer[3 + 32];
 	u8 size_presence;
 	int offset = 0;
 	int size_num_bytes;
@@ -4838,9 +4837,16 @@ end:
 static int clearpad_read_fingers_f12(struct clearpad_t *this)
 {
 	int rc, finger, num_fingers;
-	u8 buf[this->extents.n_fingers * this->extents.n_bytes_per_object];
+	size_t buf_size = this->extents.n_fingers *
+		this->extents.n_bytes_per_object;
+	u8 *buf;
 
-	memset(buf, 0, sizeof(buf));
+	if (!buf_size)
+		return -EINVAL;
+
+	buf = kzalloc(buf_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
 
 	rc = get_num_fingers_f12(this, &num_fingers);
 	if (rc)
@@ -4857,6 +4863,7 @@ static int clearpad_read_fingers_f12(struct clearpad_t *this)
 	for (finger = 0; finger < this->extents.n_fingers; finger++)
 		clearpad_report_finger_n(this, buf, finger);
 end:
+	kfree(buf);
 	return rc;
 }
 
