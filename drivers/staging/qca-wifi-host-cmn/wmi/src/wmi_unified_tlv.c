@@ -14691,13 +14691,17 @@ static QDF_STATUS extract_gtk_rsp_event_tlv(wmi_unified_t wmi_handle,
 		return QDF_STATUS_E_INVAL;
 	}
 
-	if (len < sizeof(WMI_GTK_OFFLOAD_STATUS_EVENT_fixed_param)) {
+	/* Older firmware omits key material following the replay counter. */
+	if (len < offsetof(WMI_GTK_OFFLOAD_STATUS_EVENT_fixed_param,
+			   replay_counter) + GTK_REPLAY_COUNTER_BYTES) {
 		WMI_LOGE("Invalid length for GTK status");
 		return QDF_STATUS_E_INVAL;
 	}
 
 	fixed_param = (WMI_GTK_OFFLOAD_STATUS_EVENT_fixed_param *)
 		param_buf->fixed_param;
+	if (!fixed_param)
+		return QDF_STATUS_E_INVAL;
 
 	if (fixed_param->vdev_id >= WLAN_UMAC_PSOC_MAX_VDEVS) {
 		wmi_err_rl("Invalid vdev_id %u", fixed_param->vdev_id);
