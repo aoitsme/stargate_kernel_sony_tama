@@ -1252,8 +1252,15 @@ static int sony_camera_i2c_read(struct sony_camera_data *data,
 	int rc = 0;
 	int i = 0;
 	int retry_cnt = SONY_CAMERA_MAX_RETRY_COUNT;
-	uint8_t read_data[len];
+	uint8_t *read_data;
 	struct cam_cci_ctrl cci_ctrl;
+
+	if (!len)
+		return -EINVAL;
+
+	read_data = kmalloc(len, GFP_KERNEL);
+	if (!read_data)
+		return -ENOMEM;
 
 	memset(&cci_ctrl, 0, sizeof(cci_ctrl));
 
@@ -1285,6 +1292,7 @@ static int sony_camera_i2c_read(struct sony_camera_data *data,
 				buf[i] = read_data[i];
 		}
 	}
+	kfree(read_data);
 	return rc;
 }
 
