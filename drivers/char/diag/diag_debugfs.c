@@ -863,15 +863,14 @@ static ssize_t diag_dbgfs_read_glinkinfo(struct file *file, char __user *ubuf,
 static ssize_t diag_dbgfs_write_debug(struct file *fp, const char __user *buf,
 				      size_t count, loff_t *ppos)
 {
-	const int size = 10;
-	unsigned char cmd[size];
+	unsigned char cmd[10];
 	long value = 0;
 	int len = 0;
 
 	if (count < 1)
 		return -EINVAL;
 
-	len = (count < (size - 1)) ? count : size - 1;
+	len = (count < (sizeof(cmd) - 1)) ? count : sizeof(cmd) - 1;
 	if (copy_from_user(cmd, buf, len))
 		return -EFAULT;
 
