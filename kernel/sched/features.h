@@ -6,12 +6,12 @@ SCHED_FEAT(PLACE_LAG, false)
 /*
  * Give new tasks half a slice to ease into the competition.
  */
-SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
+SCHED_FEAT(PLACE_DEADLINE_INITIAL, false)
 /*
  * Inhibit (wakeup) preemption until the current task has either matched the
  * 0-lag point or until is has exhausted it's slice.
  */
-SCHED_FEAT(RUN_TO_PARITY, true)
+SCHED_FEAT(RUN_TO_PARITY, false)
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed
@@ -92,6 +92,7 @@ SCHED_FEAT(ENERGY_AWARE, false)
  */
 SCHED_FEAT(MIN_CAPACITY_CAPPING, false)
 
+SCHED_FEAT(ENFORCE_ELIGIBILITY, false)
 /*
  * Enforce the priority of candidates selected by find_best_target()
  * ON: If the target CPU saves any energy, use that.
