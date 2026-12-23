@@ -792,7 +792,7 @@ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
  * This knob will not override the system default sched_util_clamp_min defined
  * above.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE;
+unsigned int sysctl_sched_uclamp_util_min_rt_default = 0;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -9981,11 +9981,15 @@ static void uclamp_assist(struct cgroup_subsys_state *css)
 		unsigned int min_pct, max_pct;
 		bool latency_sensitive;
 	} profiles[] = {
-		{ "top-app",           1, 100, true  },
-		{ "foreground",        0, 100, false },
-		{ "dex2oat",           0,  60, false },
-		{ "background",        0,  50, false },
-		{ "system-background", 0,  50, false },
+		{ "top-app",             10, 100, true  },
+		{ "foreground",           0, 100, true  },
+		{ "foreground_window",    0, 100, true  },
+		{ "camera-daemon",       30, 100, true  },
+		{ "nnapi-hal",            0, 100, true  },
+		{ "rt",                   0, 100, true  },
+		{ "dex2oat",              0,  60, false },
+		{ "background",           0,  50, false },
+		{ "system-background",    0,  50, false },
 	};
 	struct task_group *tg = css_tg(css);
 	char name[32];
