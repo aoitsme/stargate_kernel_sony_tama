@@ -31,7 +31,6 @@
 #include <linux/printk.h>
 #include <linux/time.h>
 #include <net/tcp.h>
-#include <vdso/time64.h>
 
 /* Scale factor beta calculation (max_cwnd = snd_cwnd * beta) */
 #define BICTCP_BETA_SCALE 1024
@@ -302,9 +301,9 @@ static void roccet_set_next_srrtt_check_ts(struct roccettcp *ca, u32 now)
 	/* Check the srrtt after 5 RTT's. Cap the assumed RTT's
 	 * at 200 ms each => 1 sec max.
 	 */
-	ca->next_srrtt_check_ts = now + min(5 * ca->curr_rtt,
-					    ROCCET_MAX_SRRTT_CHECK_INTERVAL_MS
-					    * USEC_PER_MSEC);
+	ca->next_srrtt_check_ts = now +
+		min_t(u32, 5 * ca->curr_rtt,
+		      ROCCET_MAX_SRRTT_CHECK_INTERVAL_MS * USEC_PER_MSEC);
 }
 
 static void roccet_set_next_min_rtt_probe_ts(struct roccettcp *ca)
@@ -330,7 +329,7 @@ static void update_min_rtt(struct roccettcp *ca)
 	 * since the rtt values are initialized to U32_MAX.
 	 */
 	if (ca->curr_rtt < ca->curr_min_rtt) {
-		ca->curr_min_rtt = max(ca->curr_rtt, 1);
+		ca->curr_min_rtt = max(ca->curr_rtt, 1U);
 		roccet_set_next_min_rtt_probe_ts(ca);
 	}
 }
@@ -403,7 +402,7 @@ static void update_srrtt(struct roccettcp *ca)
 	 * In these cases, set the rtt to a safe value.
 	 */
 	if (ca->curr_rtt < ca->curr_min_rtt) {
-		ca->curr_rtt = max(ca->curr_rtt, 1);
+		ca->curr_rtt = max(ca->curr_rtt, 1U);
 		ca->curr_min_rtt = ca->curr_rtt;
 	}
 
@@ -469,7 +468,7 @@ static void roccet_congestion_event(struct sock *sk, u32 now)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
 
-	u32 curr_cwnd = tcp_snd_cwnd(tp);
+	u32 curr_cwnd = tp->snd_cwnd;
 
 	ca->epoch_start = 0;
 	ca->roccet_last_event_time_us = now;
@@ -491,12 +490,11 @@ static void roccet_congestion_event(struct sock *sk, u32 now)
 		ca->last_max_cwnd = curr_cwnd;
 
 	/* Reduce cwnd by beta */
-	tcp_snd_cwnd_set(tp, min(tp->snd_cwnd_clamp,
-				 max((curr_cwnd * beta)
-				     / BICTCP_BETA_SCALE, 2U)));
+	tp->snd_cwnd = min(tp->snd_cwnd_clamp,
+			   max((curr_cwnd * beta) / BICTCP_BETA_SCALE, 2U));
 
 	/* Re-adjust ssthresh in case of ORBITER Congestion Event */
-	WRITE_ONCE(tp->snd_ssthresh, tcp_snd_cwnd(tp));
+	WRITE_ONCE(tp->snd_ssthresh, tp->snd_cwnd);
 
 	if (ca->state == LAUNCH) {
 		ca->state = ORBITER;
@@ -542,9 +540,9 @@ static void roccet_enter_min_rtt_probe(struct sock *sk, u32 now)
 	 * to avoid any "invalid"/very large RTT samples from breaking
 	 * the probing and allowing ROCCET to recover afterwards.
 	 */
-	interval = max(200 * USEC_PER_MSEC, min(ca->curr_rtt,
-						ROCCET_MAX_PROBE_INTERVAL_MS
-						* USEC_PER_MSEC));
+	interval = min_t(u32, ca->curr_rtt,
+			 ROCCET_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC);
+	interval = max_t(u32, 200 * USEC_PER_MSEC, interval);
 
 	/* This is to handle deep shared buffers with loss-based
 	 * congestion control like CUBIC. If the cwnd is not limited
@@ -555,15 +553,15 @@ static void roccet_enter_min_rtt_probe(struct sock *sk, u32 now)
 	 * we set the cwnd to its previous value after probing.
 	 */
 	if (!tcp_is_cwnd_limited(sk))
-		probe_cwnd = max(tcp_snd_cwnd(tp) / 3, TCP_INIT_CWND);
+		probe_cwnd = max_t(u32, tp->snd_cwnd / 3, TCP_INIT_CWND);
 	else
-		probe_cwnd = max(tcp_snd_cwnd(tp) / 2, TCP_INIT_CWND);
+		probe_cwnd = max_t(u32, tp->snd_cwnd / 2, TCP_INIT_CWND);
 
 	ca->probe_min_rtt_until = now + interval;
-	ca->cwnd_before_min_rtt_probe = tcp_snd_cwnd(tp);
+	ca->cwnd_before_min_rtt_probe = tp->snd_cwnd;
 
 	/* Reduce the cwnd to drain the buffer for probing. */
-	tcp_snd_cwnd_set(tp, min(probe_cwnd, tp->snd_cwnd_clamp));
+	tp->snd_cwnd = min(probe_cwnd, tp->snd_cwnd_clamp);
 
 	/* Reset current min RTT to allow probing for
 	 * a new lower and higher minimum RTT.
@@ -605,14 +603,14 @@ static void roccet_min_rtt_probe(struct sock *sk, u32 now)
 				    * USEC_PER_MSEC, ca->probe_min_rtt_until))
 		/* No state change if we are in the probing interval. */
 		return;
-	else if (time_after32(now, ca->refill_until))
+	else if (after(now, ca->refill_until))
 		/* If the probe_min_rtt_until interval has passed we likely
 		 * just entered the refill interval, so go into
 		 * RTT_PROBE_REFILL. If we are not in the refill_until
 		 * interval, something went wrong and we should quickly exit
 		 * the probing phase.
 		 *
-		 * Wraps-arounds of refill_until are caught by the time_after32
+		 * Wrap-arounds of refill_until are caught by the after()
 		 * check.
 		 */
 		pr_warn_once("TCP ROCCET: Skipped refill interval.\n");
@@ -624,8 +622,8 @@ static void roccet_min_rtt_probe(struct sock *sk, u32 now)
 	if (ca->cwnd_before_min_rtt_probe == 0)
 		pr_warn_once("TCP ROCCET: cwnd_before_min_rtt_probe is 0 during RTT_PROBE.\n");
 	else
-		tcp_snd_cwnd_set(tp, min(ca->cwnd_before_min_rtt_probe,
-					 tp->snd_cwnd_clamp));
+		tp->snd_cwnd = min(ca->cwnd_before_min_rtt_probe,
+				  tp->snd_cwnd_clamp);
 
 	ca->cwnd_before_min_rtt_probe = 0;
 
@@ -831,13 +829,13 @@ static void roccet_launch_update(struct sock *sk, u32 acked)
 			/* Halving the cwnd will undo the previous step of slow
 			 * start. Which is fine since the pipe is already full.
 			 */
-			new_cwnd = tcp_snd_cwnd(tp) / 2;
+			new_cwnd = tp->snd_cwnd / 2;
 		} else {
-			new_cwnd = tcp_snd_cwnd(tp) - (tcp_snd_cwnd(tp) / 3);
+			new_cwnd = tp->snd_cwnd - (tp->snd_cwnd / 3);
 		}
-		tcp_snd_cwnd_set(tp, min(max(new_cwnd, TCP_INIT_CWND),
-					 tp->snd_cwnd_clamp));
-		WRITE_ONCE(tp->snd_ssthresh, tcp_snd_cwnd(tp));
+		tp->snd_cwnd = min(max_t(u32, new_cwnd, TCP_INIT_CWND),
+				  tp->snd_cwnd_clamp);
+		WRITE_ONCE(tp->snd_ssthresh, tp->snd_cwnd);
 		ca->roccet_last_event_time_us = now;
 		ca->last_event_time_set = true;
 		ca->state = ORBITER;
@@ -928,7 +926,7 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
 	 * with explicit s64 conversion afterwards.
 	 */
 	sent_more_than_acked = (s64)(s32)(sent - received) >
-			       (s64)div_u64((u64)tcp_snd_cwnd(tp) *
+			       (s64)div_u64((u64)tp->snd_cwnd *
 					    (u64)tp->mss_cache, 100);
 
 	/* Check if it's time to evaluate the srRTT */
@@ -983,8 +981,8 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
 		ca->ack_carry_over = 0;
 	}
 
-	bictcp_update(ca, tcp_snd_cwnd(tp), acked);
-	tcp_cong_avoid_ai(tp, max(1, ca->cnt), acked);
+	bictcp_update(ca, tp->snd_cwnd, acked);
+	tcp_cong_avoid_ai(tp, max(1U, ca->cnt), acked);
 }
 
 /* The Cubic ssthresh calculation is also used for ROCCET.
@@ -995,7 +993,7 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
-	u32 cwnd = tcp_snd_cwnd(tp);
+	u32 cwnd = tp->snd_cwnd;
 
 	/* In LAUNCH, we want no reduction on loss/ECN.
 	 * On ECN this is set later on in roccet_state()
@@ -1025,7 +1023,7 @@ static u32 roccet_handle_recovery(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
-	u32 cwnd = tcp_snd_cwnd(tp);
+	u32 cwnd = tp->snd_cwnd;
 
 	/* If a loss occurs in the refill phase of min RTT probing
 	 * we reduce the cwnd and abort the refill.
@@ -1038,7 +1036,7 @@ static u32 roccet_handle_recovery(struct sock *sk)
 	 */
 	if (ca->state == RTT_PROBE) {
 		roccet_min_rtt_probe_ce(ca, cwnd);
-		return tcp_snd_cwnd(tp);
+		return tp->snd_cwnd;
 	}
 
 	/* On loss in LAUNCH, enter ORBITER without a cwnd reduction. */
@@ -1150,14 +1148,20 @@ static void roccet_cwnd_event_tx_start(struct sock *sk)
 	 * see tcp_slow_start_after_idle_check().
 	 */
 	if (!tp->packets_out &&
-	    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_slow_start_after_idle) &&
+	    READ_ONCE(sysctl_tcp_slow_start_after_idle) &&
 	    delta >= inet_csk(sk)->icsk_rto) {
-		tp->snd_ssthresh = tcp_snd_cwnd(tp);
-		tcp_snd_cwnd_set(tp, min(TCP_INIT_CWND, tp->snd_cwnd_clamp));
+		tp->snd_ssthresh = tp->snd_cwnd;
+		tp->snd_cwnd = min_t(u32, TCP_INIT_CWND, tp->snd_cwnd_clamp);
 		ca->state = LAUNCH;
 	}
 
 	roccet_handle_state_transitions(sk, prev_state, jiffies_to_usecs(now));
+}
+
+static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
+{
+	if (event == CA_EVENT_TX_START)
+		roccet_cwnd_event_tx_start(sk);
 }
 
 /* Handle different loss-states and perform adequate cwnd reductions.
@@ -1172,9 +1176,9 @@ static void roccet_state(struct sock *sk, u8 new_state)
 
 	if (new_state == TCP_CA_Loss) {
 		roccet_reset(sk, ca);
-		tcp_snd_cwnd_set(tp, min(TCP_INIT_CWND, tp->snd_cwnd_clamp));
-		WRITE_ONCE(tp->snd_ssthresh, max(tp->snd_ssthresh,
-						 tcp_snd_cwnd(tp)));
+		tp->snd_cwnd = min_t(u32, TCP_INIT_CWND, tp->snd_cwnd_clamp);
+		WRITE_ONCE(tp->snd_ssthresh,
+			   max(tp->snd_ssthresh, tp->snd_cwnd));
 	} else if (tcp_in_cwnd_reduction(sk)) {
 		/* In this case we don't want a further window reduction */
 	} else if (new_state == TCP_CA_CWR) {
@@ -1182,7 +1186,7 @@ static void roccet_state(struct sock *sk, u8 new_state)
 		 * however afterwards always set Wmax to the current cwnd
 		 * except during min RTT probing.
 		 */
-		cwnd = tcp_snd_cwnd(tp);
+		cwnd = tp->snd_cwnd;
 		roccet_congestion_event(sk, now);
 		if (ca->state != RTT_PROBE_ENTER && ca->state != RTT_PROBE &&
 		    ca->state != RTT_PROBE_REFILL)
@@ -1190,7 +1194,7 @@ static void roccet_state(struct sock *sk, u8 new_state)
 	} else if (new_state == TCP_CA_Recovery) {
 		/* Directly reduce cwnd and rely on pacing */
 		cwnd = roccet_handle_recovery(sk);
-		tcp_snd_cwnd_set(tp, min(cwnd, tp->snd_cwnd_clamp));
+		tp->snd_cwnd = min(cwnd, tp->snd_cwnd_clamp);
 	}
 
 	roccet_handle_state_transitions(sk, prev_state, now);
@@ -1262,19 +1266,18 @@ static void roccet_update_pacing_rate(struct sock *sk)
 	 *	 If snd_cwnd >= (tp->snd_ssthresh / 2), we are approaching
 	 *	 end of slow start and should slow down.
 	 */
-	if (ca->state == RTT_PROBE || tcp_snd_cwnd(tp) >= tp->snd_ssthresh / 2)
+	if (ca->state == RTT_PROBE || tp->snd_cwnd >= tp->snd_ssthresh / 2)
 		/* Pacing rate of 100%
 		 * (instead of ipv4.sysctl_tcp_pacing_ca_ratio)
 		 */
 		rate *= 100;
 	else
 		/* Here we are well inside of slow start
-		 * (tcp_snd_cwnd(tp) < tp->snd_ssthresh / 2)
+		 * (tp->snd_cwnd < tp->snd_ssthresh / 2)
 		 */
-		rate *= READ_ONCE
-			(sock_net(sk)->ipv4.sysctl_tcp_pacing_ss_ratio);
+		rate *= READ_ONCE(sysctl_tcp_pacing_ss_ratio);
 
-	rate *= max(tcp_snd_cwnd(tp), tp->packets_out);
+	rate *= max(tp->snd_cwnd, tp->packets_out);
 
 	if (likely(tp->srtt_us))
 		do_div(rate, tp->srtt_us);
@@ -1308,8 +1311,7 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 	}
 }
 
-static void roccet_control(struct sock *sk, u32 ack, int flag,
-			   const struct rate_sample *rs)
+static void roccet_control(struct sock *sk, const struct rate_sample *rs)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
 
@@ -1376,7 +1378,7 @@ static struct tcp_congestion_ops roccet_tcp __read_mostly = {
 	.ssthresh = roccet_recalc_ssthresh,
 	.set_state = roccet_state,
 	.undo_cwnd = tcp_reno_undo_cwnd,
-	.cwnd_event_tx_start = roccet_cwnd_event_tx_start,
+	.cwnd_event = roccet_cwnd_event,
 	.pkts_acked = roccet_acked,
 	.cong_control = roccet_control,
 	.owner = THIS_MODULE,
