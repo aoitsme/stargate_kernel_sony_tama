@@ -147,8 +147,15 @@ static int clearpad_i2c_write_block(struct device *dev, u16 addr, const u8 *buf,
 		int len)
 {
 	struct clearpad_i2c_t *this = dev_get_drvdata(dev);
-	u8 txbuf[len + 1];
+	u8 *txbuf;
 	int rc = 0;
+
+	if (len < 0)
+		return -EINVAL;
+
+	txbuf = kmalloc(len + 1, GFP_KERNEL);
+	if (!txbuf)
+		return -ENOMEM;
 
 	txbuf[0] = addr & 0xff;
 	memcpy(txbuf + 1, buf, len);
@@ -168,6 +175,7 @@ static int clearpad_i2c_write_block(struct device *dev, u16 addr, const u8 *buf,
 		rc -= 1;
 exit:
 	mutex_unlock(&this->page_mutex);
+	kfree(txbuf);
 	return rc;
 }
 
