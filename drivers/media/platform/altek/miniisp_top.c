@@ -32,6 +32,8 @@
 #include <linux/namei.h>
 #include <linux/fcntl.h>
 #include <linux/firmware.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
 #include "include/miniisp.h"
 #include "include/miniisp_ctrl.h"
 #include "include/miniisp_customer_define.h"
@@ -1170,10 +1172,17 @@ void mini_isp_memory_write(u32 memory_addr, u8 *write_buffer, u32 write_len)
 	u32 start_mem_addr = memory_addr;
 	u32 end_mem_addr = memory_addr + write_len;
 	struct misp_data *devdata;
-	u8 send_buffer_value[EMODE_TXCMD_LEN + write_len];
+	u8 *send_buffer_value;
 	struct misp_global_variable *dev_global_variable;
 	u32 wt_len = write_len;
 	u8 *wt_buffer;
+
+	send_buffer_value = kvmalloc(EMODE_TXCMD_LEN + (size_t)write_len,
+				     GFP_KERNEL);
+	if (!send_buffer_value) {
+		misp_err("%s: allocate write buffer failed", __func__);
+		return;
+	}
 
 	dev_global_variable = get_mini_isp_global_variable();
 	devdata = get_mini_isp_intf(MINIISP_I2C_SLAVE);
@@ -1222,6 +1231,7 @@ void mini_isp_memory_write(u32 memory_addr, u8 *write_buffer, u32 write_len)
 					NULL,
 					EMODE_TXCMD_LEN + write_len);
 	}
+	kvfree(send_buffer_value);
 	/* dev_global_variable->before_booting = 0; */
 }
 
