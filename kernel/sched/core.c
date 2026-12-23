@@ -9972,14 +9972,63 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	return &tg->css;
 }
 
+#ifdef CONFIG_UCLAMP_ASSIST
+/* Set the initial requests before publishing the new task group. */
+static void uclamp_assist(struct cgroup_subsys_state *css)
+{
+	static const struct {
+		const char *name;
+		unsigned int min_pct, max_pct;
+		bool latency_sensitive;
+	} profiles[] = {
+		{ "top-app",           1, 100, true  },
+		{ "foreground",        0, 100, false },
+		{ "dex2oat",           0,  60, false },
+		{ "background",        0,  50, false },
+		{ "system-background", 0,  50, false },
+	};
+	struct task_group *tg = css_tg(css);
+	char name[32];
+	int i;
+
+	if (!css->cgroup->kn || cgroup_name(css->cgroup, name, sizeof(name)) < 0)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+		enum uclamp_id id;
+
+		if (strcmp(name, profiles[i].name))
+			continue;
+
+		static_branch_enable(&sched_uclamp_used);
+		for_each_clamp_id(id) {
+			unsigned int pct = id == UCLAMP_MIN ? profiles[i].min_pct :
+							       profiles[i].max_pct;
+
+			uclamp_se_set(&tg->uclamp_req[id],
+				      DIV_ROUND_CLOSEST(pct * SCHED_CAPACITY_SCALE, 100),
+				      false);
+			/* cpu.uclamp.* stores percentages with two decimals. */
+			tg->uclamp_pct[id] = pct * 100;
+		}
+		tg->latency_sensitive = profiles[i].latency_sensitive;
+		break;
+	}
+}
+#endif
+
 /* Expose task group only after completing cgroup initialization */
 static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 	struct task_group *parent = css_tg(css->parent);
 
-	if (parent)
+	if (parent) {
+#ifdef CONFIG_UCLAMP_ASSIST
+		uclamp_assist(css);
+#endif
 		sched_online_group(tg, parent);
+	}
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	/* Propagate the effective uclamp value for the new group */
