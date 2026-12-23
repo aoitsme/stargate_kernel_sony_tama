@@ -757,6 +757,7 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
 
 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
+	cached->iowait_boost_enable = tunables->iowait_boost_enable;
 }
 
 static void sugov_clear_global_tunables(void)
@@ -781,6 +782,7 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
 	sg_policy->down_rate_delay_ns =
 		cached->down_rate_limit_us * NSEC_PER_USEC;
 	update_min_rate_limit_ns(sg_policy);
+	tunables->iowait_boost_enable = cached->iowait_boost_enable;
 }
 
 static int sugov_init(struct cpufreq_policy *policy)
