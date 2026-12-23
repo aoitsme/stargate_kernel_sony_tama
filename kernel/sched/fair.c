@@ -892,7 +892,15 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
 		node = node->rb_right;
 	}
 found:
-	if (!best || (curr && entity_before(curr, best)))
+	/*
+	 * Eligibility is calculated from the runqueue average and can be
+	 * temporarily empty while a task is being reweighted or its lag is
+	 * updated. Never return NULL while runnable entities still exist: the
+	 * scheduler callers treat the result as a valid entity.
+	 */
+	if (!best)
+		best = curr ?: se;
+	else if (curr && entity_before(curr, best))
 		best = curr;
 
 	return best;
@@ -8445,6 +8453,8 @@ again:
 		}
 
 		se = pick_next_entity(cfs_rq, curr);
+		if (unlikely(!se))
+			goto idle;
 		cfs_rq = group_cfs_rq(se);
 	} while (cfs_rq);
 
@@ -8493,6 +8503,8 @@ simple:
 
 	do {
 		se = pick_next_entity(cfs_rq, NULL);
+		if (unlikely(!se))
+			goto idle;
 		set_next_entity(cfs_rq, se);
 		cfs_rq = group_cfs_rq(se);
 	} while (cfs_rq);
