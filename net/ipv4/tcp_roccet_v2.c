@@ -22,21 +22,6 @@
 #include <linux/printk.h>
 #include <linux/time.h>
 #include <net/tcp.h>
-#include <vdso/time64.h>
-
-#ifndef ICSK_CA_PRIV_SIZE
-#define ICSK_CA_PRIV_SIZE sizeof(((struct inet_connection_sock *)0)->icsk_ca_priv)
-#endif
-
-static inline u32 roccet_v2_snd_cwnd(const struct tcp_sock *tp)
-{
-	return tcp_snd_cwnd(tp);
-}
-
-static inline void roccet_v2_snd_cwnd_set(struct tcp_sock *tp, u32 cwnd)
-{
-	tcp_snd_cwnd_set(tp, cwnd);
-}
 
 #define ROCCET_V2_BETA_SCALE 1024
 #define ROCCET_V2_BW_SCALE 20
@@ -264,7 +249,7 @@ static void roccet_v2_init_pacing_from_rtt(struct sock *sk)
 		rtt_us = USEC_PER_MSEC;
 	}
 
-	rate = (u64)roccet_v2_snd_cwnd(tp) * tp->mss_cache * USEC_PER_SEC;
+	rate = (u64)tp->snd_cwnd * tp->mss_cache * USEC_PER_SEC;
 	rate = (rate * clamp_t(u32, READ_ONCE(launch_pacing_pct), 125U, 300U)) / 100;
 	do_div(rate, rtt_us);
 	rate = max_t(u64, rate, 12000ULL);
@@ -355,7 +340,7 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 
 	/* Track bounded Wi-Fi/cellular ACK aggregation burst size */
 	if (rs->acked_sacked > 1) {
-		u32 cap = min_t(u32, max(roccet_v2_snd_cwnd(tp) >> 1, 8U), 64U);
+		u32 cap = min_t(u32, max(tp->snd_cwnd >> 1, 8U), 64U);
 		u16 sample_extra = min_t(u32, rs->acked_sacked, cap);
 
 		if (sample_extra > ca->extra_acked)
@@ -399,8 +384,10 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 				ca->bw_lo = clamped;
 		}
 		if (ca->state != LAUNCH && inflight > TCP_INIT_CWND) {
-			u32 cap_in = max(roccet_v2_bdp_bw(mbw, ca->curr_min_rtt, 115, TCP_INIT_CWND),
-					 (inflight * 92) / 100);
+			u32 cap_in = max_t(u32,
+					   roccet_v2_bdp_bw(mbw, ca->curr_min_rtt,
+							    115, TCP_INIT_CWND),
+					   (inflight * 92) / 100);
 
 			if (!ca->inflight_hi || cap_in < ca->inflight_hi)
 				ca->inflight_hi = cap_in;
@@ -511,8 +498,8 @@ static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *r
 		u32 target = roccet_v2_target_cwnd(sk, 150);
 
 		ca->full_bw_reached = 1;
-		roccet_v2_snd_cwnd_set(tp, min(roccet_v2_snd_cwnd(tp), target));
-		WRITE_ONCE(tp->snd_ssthresh, roccet_v2_snd_cwnd(tp));
+		tp->snd_cwnd = min(tp->snd_cwnd, target);
+		WRITE_ONCE(tp->snd_ssthresh, tp->snd_cwnd);
 		ca->roccet_last_event_time_us = now;
 		if (delay_exit || loss_exit)
 			ca->state = DRAIN;
@@ -523,12 +510,12 @@ static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *r
 
 	/* Direct BBRv3-style LAUNCH growth (ignores snd_ssthresh so 1 loss never freezes ramp) */
 	if (rs->acked_sacked > 0) {
-		u32 curr_cwnd = roccet_v2_snd_cwnd(tp);
+		u32 curr_cwnd = tp->snd_cwnd;
 		u32 target = roccet_v2_target_cwnd(sk, 250);
 
 		if (curr_cwnd < target || curr_cwnd < 2 * TCP_INIT_CWND) {
 			curr_cwnd += rs->acked_sacked;
-			roccet_v2_snd_cwnd_set(tp, min(curr_cwnd, tp->snd_cwnd_clamp));
+			tp->snd_cwnd = min(curr_cwnd, tp->snd_cwnd_clamp);
 		}
 	}
 }
@@ -606,12 +593,12 @@ static void roccet_v2_orbiter_update(struct sock *sk, const struct rate_sample *
 	/* Keep cwnd provisioned (extra headroom during PROBE_UP so probing is never cwnd-bound) */
 	target = roccet_v2_target_cwnd(sk,
 			(ca->cycle_phase == CYCLE_PROBE_UP) ? max(cap_pct, 260U) : cap_pct);
-	curr_cwnd = roccet_v2_snd_cwnd(tp);
+	curr_cwnd = tp->snd_cwnd;
 	if (curr_cwnd < target) {
 		curr_cwnd = min(curr_cwnd + rs->acked_sacked, target);
-		roccet_v2_snd_cwnd_set(tp, curr_cwnd);
+		tp->snd_cwnd = curr_cwnd;
 	} else if (curr_cwnd > target && ca->cycle_phase != CYCLE_PROBE_UP) {
-		roccet_v2_snd_cwnd_set(tp, target);
+		tp->snd_cwnd = target;
 	}
 }
 
@@ -639,16 +626,16 @@ static void roccet_v2_enter_min_rtt_probe(struct sock *sk, u32 now)
 		return;
 	}
 
-	interval = max(roccet_v2_probe_min_us(),
-		       min(ca->curr_rtt,
-			   ROCCET_V2_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC));
+	interval = min_t(u32, ca->curr_rtt,
+			 ROCCET_V2_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC);
+	interval = max_t(u32, roccet_v2_probe_min_us(), interval);
 
 	probe_cwnd = min(roccet_v2_bdp(ca, 75, 4U),
-			 max((roccet_v2_snd_cwnd(tp) * 3) / 4, 4U));
+			 max_t(u32, (tp->snd_cwnd * 3) / 4, 4U));
 
 	ca->probe_min_rtt_until = now + interval;
-	ca->prior_cwnd = roccet_v2_snd_cwnd(tp);
-	roccet_v2_snd_cwnd_set(tp, min(probe_cwnd, tp->snd_cwnd_clamp));
+	ca->prior_cwnd = tp->snd_cwnd;
+	tp->snd_cwnd = min(probe_cwnd, tp->snd_cwnd_clamp);
 	ca->curr_min_rtt = U32_MAX;
 
 	ca->refill_until = ca->probe_min_rtt_until + interval;
@@ -668,7 +655,7 @@ static void roccet_v2_min_rtt_probe(struct sock *sk, u32 now)
 		return;
 
 	if (ca->prior_cwnd) {
-		roccet_v2_snd_cwnd_set(tp, min(ca->prior_cwnd, tp->snd_cwnd_clamp));
+		tp->snd_cwnd = min(ca->prior_cwnd, tp->snd_cwnd_clamp);
 		ca->prior_cwnd = 0;
 	}
 	ca->state = RTT_PROBE_REFILL;
@@ -736,7 +723,7 @@ static u32 roccet_v2_recalc_ssthresh(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct roccetv2tcp *ca = inet_csk_ca(sk);
-	u32 cwnd = roccet_v2_snd_cwnd(tp);
+	u32 cwnd = tp->snd_cwnd;
 
 	if (ca->state == LAUNCH && !ca->full_bw_reached)
 		return TCP_INFINITE_SSTHRESH;
@@ -744,10 +731,13 @@ static u32 roccet_v2_recalc_ssthresh(struct sock *sk)
 	if (roccet_v2_is_wireless_loss(ca)) {
 		u32 wbeta = clamp_t(u32, READ_ONCE(wireless_beta), 512U, ROCCET_V2_BETA_SCALE);
 
-		return max((cwnd * wbeta) / ROCCET_V2_BETA_SCALE, TCP_INIT_CWND);
+		return max_t(u32, (cwnd * wbeta) / ROCCET_V2_BETA_SCALE,
+			     TCP_INIT_CWND);
 	}
-	return max((cwnd * clamp_t(u32, READ_ONCE(beta), 512U, ROCCET_V2_BETA_SCALE)) /
-		   ROCCET_V2_BETA_SCALE, TCP_INIT_CWND);
+	return max_t(u32,
+		     (cwnd * clamp_t(u32, READ_ONCE(beta), 512U,
+				     ROCCET_V2_BETA_SCALE)) /
+		     ROCCET_V2_BETA_SCALE, TCP_INIT_CWND);
 }
 
 static u32 roccet_v2_undo_cwnd(struct sock *sk)
@@ -758,7 +748,7 @@ static u32 roccet_v2_undo_cwnd(struct sock *sk)
 	/* Spurious loss: clear loss clamps & snap back immediately */
 	ca->bw_lo = 0;
 	ca->inflight_hi = 0;
-	return max(roccet_v2_snd_cwnd(tp), ca->prior_cwnd);
+	return max(tp->snd_cwnd, ca->prior_cwnd);
 }
 
 static void roccet_v2_cwnd_event(struct sock *sk, enum tcp_ca_event event)
@@ -786,7 +776,7 @@ static void roccet_v2_state(struct sock *sk, u8 new_state)
 
 		resume_cwnd = clamp_t(u32, resume_cwnd, TCP_INIT_CWND, tp->snd_cwnd_clamp);
 		roccet_v2_reset(sk, ca, true);
-		roccet_v2_snd_cwnd_set(tp, resume_cwnd);
+		tp->snd_cwnd = resume_cwnd;
 		WRITE_ONCE(tp->snd_ssthresh, max(tp->snd_ssthresh, resume_cwnd));
 	}
 }
@@ -822,26 +812,26 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 
 		if (!ca->in_recovery) {
 			ca->in_recovery = 1;
-			ca->prior_cwnd = max(ca->prior_cwnd, roccet_v2_snd_cwnd(tp));
+			ca->prior_cwnd = max(ca->prior_cwnd, tp->snd_cwnd);
 			/* Exit LAUNCH only on sustained loss (avoid premature 65Mbps exit) */
 			if (ca->state == LAUNCH && ca->launch_loss_cnt >= 2) {
 				ca->full_bw_reached = 1;
 				ca->roccet_last_event_time_us = now;
 				ca->state = DRAIN;
 			}
-			cwnd = max_t(u32, roccet_v2_snd_cwnd(tp) - min(roccet_v2_snd_cwnd(tp), (u32)rs->losses), 1U);
+			cwnd = max_t(u32, tp->snd_cwnd - min(tp->snd_cwnd, (u32)rs->losses), 1U);
 			cwnd = max(cwnd, tcp_packets_in_flight(tp) + max(rs->acked_sacked, 1U));
 		} else {
 			u32 cap = roccet_v2_target_cwnd(sk,
 				clamp_t(u32, READ_ONCE(bdp_cwnd_cap_pct), 120U, 300U));
 
-			cwnd = max(roccet_v2_snd_cwnd(tp),
+			cwnd = max(tp->snd_cwnd,
 				   tcp_packets_in_flight(tp) + rs->acked_sacked);
 			if (ca->full_bw_reached)
 				cwnd = min(cwnd, cap);
 		}
 		cwnd = clamp_t(u32, cwnd, TCP_INIT_CWND, tp->snd_cwnd_clamp);
-		roccet_v2_snd_cwnd_set(tp, cwnd);
+		tp->snd_cwnd = cwnd;
 		roccet_v2_update_pacing_rate(sk);
 		return;
 	} else if (ca->in_recovery) {
@@ -853,9 +843,9 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 		if (restore > 0) {
 			u32 cap = roccet_v2_target_cwnd(sk,
 				clamp_t(u32, READ_ONCE(bdp_cwnd_cap_pct), 120U, 300U));
-			u32 cwnd = max(roccet_v2_snd_cwnd(tp), min(restore, cap));
+			u32 cwnd = max(tp->snd_cwnd, min(restore, cap));
 
-			roccet_v2_snd_cwnd_set(tp, min(cwnd, tp->snd_cwnd_clamp));
+			tp->snd_cwnd = min(cwnd, tp->snd_cwnd_clamp);
 		}
 	}
 
