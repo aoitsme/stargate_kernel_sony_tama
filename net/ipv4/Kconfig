@@ -672,11 +672,11 @@ config TCP_CONG_ROCCET
 	  maintaining a similar throughput as CUBIC while reducing latency.
 	  For more information, see: https://arxiv.org/abs/2510.25281
 
-config TCP_CONG_ROCCET_V2
-	tristate "ROCCET v2 TCP (Aggressive Wireless/5G)"
+config TCP_CONG_ROCCET_PLUS
+	tristate "ROCCET+ TCP (Aggressive Wireless/5G)"
 	default y
 	help
-	  ROCCET v2 extends TCP ROCCET with wireless random-loss discrimination,
+	  ROCCET+ extends TCP ROCCET with wireless random-loss discrimination,
 	  aggressive non-yielding cubic ramp, shorter RTT probing, and adaptive
 	  proactive/draining pacing for high throughput and low latency on 4G/5G
 	  and congested Wi-Fi links.
@@ -736,8 +736,8 @@ choice
 	config DEFAULT_ROCCET
 		bool "ROCCET" if TCP_CONG_ROCCET=y
 
-	config DEFAULT_ROCCET_V2
-		bool "ROCCET v2" if TCP_CONG_ROCCET_V2=y
+	config DEFAULT_ROCCET_PLUS
+		bool "ROCCET+" if TCP_CONG_ROCCET_PLUS=y
 
 	config DEFAULT_RENO
 		bool "Reno"
@@ -764,7 +764,7 @@ config DEFAULT_TCP_CONG
 	default "cdg" if DEFAULT_CDG
 	default "bbr" if DEFAULT_BBR
 	default "roccet" if DEFAULT_ROCCET
-	default "roccet_v2" if DEFAULT_ROCCET_V2
+	default "roccet+" if DEFAULT_ROCCET_PLUS
 	default "cubic"
 
 config TCP_MD5SIG

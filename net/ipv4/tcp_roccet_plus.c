@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * TCP ROCCET v2: Precision Delivery-Rate & srRTT Hybrid Congestion Control
+ * TCP ROCCET+: Precision Delivery-Rate & srRTT Hybrid Congestion Control
  *
  * Designed for mobile Wi-Fi, 4G/5G, and weak/0-bar wireless links:
  *  - 2-window max delivery-rate filter with Wi-Fi ACK-compression spike guard
@@ -11,7 +11,7 @@
  *    90% PROBE_DOWN 1-RTT drain -> 101% CRUISE dropping to 98% on srRTT rise)
  *  - BBRv3-class packet conservation in TCP_CA_Recovery + instant cwnd restore
  *  - Preserves bandwidth & min_rtt across RTO for zero-stall 0-bar Wi-Fi
- *  - 100% KMI-safe (sizeof(struct roccetv2tcp) <= ICSK_CA_PRIV_SIZE = 104B)
+ *  - 100% KMI-safe (sizeof(struct roccet_plus_tcp) <= ICSK_CA_PRIV_SIZE = 104B)
  */
 
 #include <linux/jiffies.h>
@@ -23,14 +23,14 @@
 #include <linux/time.h>
 #include <net/tcp.h>
 
-#define ROCCET_V2_BETA_SCALE 1024
-#define ROCCET_V2_BW_SCALE 20
-#define ROCCET_V2_BW_UNIT (1ULL << ROCCET_V2_BW_SCALE)
-#define ROCCET_V2_ALPHA_TIMES_100 25
-#define ROCCET_V2_MAX_PROBE_INTERVAL_MS 10000
-#define ROCCET_V2_MIN_TSO_RATE 1200000
+#define ROCCET_PLUS_BETA_SCALE 1024
+#define ROCCET_PLUS_BW_SCALE 20
+#define ROCCET_PLUS_BW_UNIT (1ULL << ROCCET_PLUS_BW_SCALE)
+#define ROCCET_PLUS_ALPHA_TIMES_100 25
+#define ROCCET_PLUS_MAX_PROBE_INTERVAL_MS 10000
+#define ROCCET_PLUS_MIN_TSO_RATE 1200000
 
-enum roccet_v2_state {
+enum roccet_plus_state {
 	LAUNCH,
 	ORBITER,
 	DRAIN,
@@ -39,7 +39,7 @@ enum roccet_v2_state {
 	RTT_PROBE_REFILL
 };
 
-enum roccet_v2_cycle_phase {
+enum roccet_plus_cycle_phase {
 	CYCLE_PROBE_UP,
 	CYCLE_PROBE_DOWN,
 	CYCLE_CRUISE
@@ -48,7 +48,7 @@ enum roccet_v2_cycle_phase {
 /*
  * KMI-safe private state: 18 * u32 (72B) + u16 (2B) + u16 (2B) + u8 (1B) = 80B <= 104B
  */
-struct roccetv2tcp {
+struct roccet_plus_tcp {
 	/* Delivery-rate & loss-bound model */
 	u32 bw_win[2];		/* 2-window max delivery rate filter */
 	u32 bw_latest;		/* Max delivery rate in current RTT */
@@ -86,7 +86,7 @@ struct roccetv2tcp {
 	    pad : 3;
 };
 
-/* Live-tunable ROCCET v2 module parameters */
+/* Live-tunable ROCCET+ module parameters */
 static uint launch_pacing_pct __read_mostly = 270;
 static uint launch_srrtt_thresh __read_mostly = 160;
 static uint probe_up_pct __read_mostly = 125;
@@ -140,21 +140,21 @@ MODULE_PARM_DESC(probe_min_ms, "Minimum duration in ms of min_rtt probe");
 module_param(cruise_rounds, uint, 0644);
 MODULE_PARM_DESC(cruise_rounds, "Number of CRUISE RTT rounds between PROBE_UPs");
 
-static inline u32 roccet_v2_max_bw(const struct roccetv2tcp *ca)
+static inline u32 roccet_plus_max_bw(const struct roccet_plus_tcp *ca)
 {
 	return max(ca->bw_win[0], ca->bw_win[1]);
 }
 
-static inline u32 roccet_v2_eff_bw(const struct roccetv2tcp *ca)
+static inline u32 roccet_plus_eff_bw(const struct roccet_plus_tcp *ca)
 {
-	u32 mbw = roccet_v2_max_bw(ca);
+	u32 mbw = roccet_plus_max_bw(ca);
 
 	if (ca->bw_lo && mbw)
 		return min(mbw, ca->bw_lo);
 	return mbw;
 }
 
-static inline void roccet_v2_advance_bw_window(struct roccetv2tcp *ca)
+static inline void roccet_plus_advance_bw_window(struct roccet_plus_tcp *ca)
 {
 	if (!ca->bw_win[1])
 		return;
@@ -162,22 +162,22 @@ static inline void roccet_v2_advance_bw_window(struct roccetv2tcp *ca)
 	ca->bw_win[1] = 0;
 }
 
-static inline u32 roccet_v2_probe_interval_us(void)
+static inline u32 roccet_plus_probe_interval_us(void)
 {
 	return clamp_t(u32, READ_ONCE(probe_interval_ms), 2000U, 30000U) * USEC_PER_MSEC;
 }
 
-static inline u32 roccet_v2_probe_min_us(void)
+static inline u32 roccet_plus_probe_min_us(void)
 {
 	return clamp_t(u32, READ_ONCE(probe_min_ms), 20U, 500U) * USEC_PER_MSEC;
 }
 
-static inline u32 roccet_v2_drain_us(void)
+static inline u32 roccet_plus_drain_us(void)
 {
 	return clamp_t(u32, READ_ONCE(drain_ms), 15U, 500U) * USEC_PER_MSEC;
 }
 
-static inline bool roccet_v2_is_wireless_loss(const struct roccetv2tcp *ca)
+static inline bool roccet_plus_is_wireless_loss(const struct roccet_plus_tcp *ca)
 {
 	return ca->curr_min_rtt != U32_MAX &&
 	       ca->curr_srrtt < READ_ONCE(wireless_loss_srrtt_thresh) &&
@@ -185,7 +185,7 @@ static inline bool roccet_v2_is_wireless_loss(const struct roccetv2tcp *ca)
 }
 
 /* Compute BDP in packets scaled by gain_pct (e.g. 100 = 1.0x BDP) */
-static u32 roccet_v2_bdp_bw(u32 bw, u32 min_rtt, u32 gain_pct, u32 floor_pkts)
+static u32 roccet_plus_bdp_bw(u32 bw, u32 min_rtt, u32 gain_pct, u32 floor_pkts)
 {
 	u64 w;
 
@@ -194,21 +194,21 @@ static u32 roccet_v2_bdp_bw(u32 bw, u32 min_rtt, u32 gain_pct, u32 floor_pkts)
 
 	w = (u64)bw * (u64)min_rtt;
 	w = (w * gain_pct) / 100;
-	w = (w + ROCCET_V2_BW_UNIT - 1) >> ROCCET_V2_BW_SCALE;
+	w = (w + ROCCET_PLUS_BW_UNIT - 1) >> ROCCET_PLUS_BW_SCALE;
 	return max_t(u32, (u32)min_t(u64, w, U32_MAX), floor_pkts);
 }
 
-static inline u32 roccet_v2_bdp(const struct roccetv2tcp *ca, u32 gain_pct, u32 floor_pkts)
+static inline u32 roccet_plus_bdp(const struct roccet_plus_tcp *ca, u32 gain_pct, u32 floor_pkts)
 {
-	return roccet_v2_bdp_bw(roccet_v2_eff_bw(ca), ca->curr_min_rtt, gain_pct, floor_pkts);
+	return roccet_plus_bdp_bw(roccet_plus_eff_bw(ca), ca->curr_min_rtt, gain_pct, floor_pkts);
 }
 
-static u32 roccet_v2_tso_segs_goal(struct sock *sk)
+static u32 roccet_plus_tso_segs_goal(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	u32 min_segs, bytes, segs;
 
-	min_segs = READ_ONCE(sk->sk_pacing_rate) < (ROCCET_V2_MIN_TSO_RATE >> 3) ? 1 : 2;
+	min_segs = READ_ONCE(sk->sk_pacing_rate) < (ROCCET_PLUS_MIN_TSO_RATE >> 3) ? 1 : 2;
 	bytes = min_t(unsigned long,
 		      READ_ONCE(sk->sk_pacing_rate) >> READ_ONCE(sk->sk_pacing_shift),
 		      sk->sk_gso_max_size - 1 - MAX_TCP_HEADER);
@@ -216,29 +216,29 @@ static u32 roccet_v2_tso_segs_goal(struct sock *sk)
 	return min_t(u32, segs, 0x7FU);
 }
 
-static u32 roccet_v2_min_tso_segs(struct sock *sk)
+static u32 roccet_plus_min_tso_segs(struct sock *sk)
 {
-	return roccet_v2_tso_segs_goal(sk);
+	return roccet_plus_tso_segs_goal(sk);
 }
 
-static u32 roccet_v2_sndbuf_expand(struct sock *sk)
+static u32 roccet_plus_sndbuf_expand(struct sock *sk)
 {
 	return 3;
 }
 
-static void roccet_v2_set_next_min_rtt_probe_ts(struct roccetv2tcp *ca)
+static void roccet_plus_set_next_min_rtt_probe_ts(struct roccet_plus_tcp *ca)
 {
 	if (ca->state == RTT_PROBE || ca->state == RTT_PROBE_REFILL)
 		return;
 
 	ca->next_min_rtt_probe = jiffies_to_usecs(tcp_jiffies32) +
-				 roccet_v2_probe_interval_us();
+				 roccet_plus_probe_interval_us();
 }
 
-static void roccet_v2_init_pacing_from_rtt(struct sock *sk)
+static void roccet_plus_init_pacing_from_rtt(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	u32 rtt_us;
 	u64 rate;
 
@@ -257,7 +257,7 @@ static void roccet_v2_init_pacing_from_rtt(struct sock *sk)
 		   min_t(u64, rate, READ_ONCE(sk->sk_max_pacing_rate)));
 }
 
-static void roccet_v2_reset(struct sock *sk, struct roccetv2tcp *ca, bool preserve_model)
+static void roccet_plus_reset(struct sock *sk, struct roccet_plus_tcp *ca, bool preserve_model)
 {
 	u32 prev_bw0 = ca->bw_win[0];
 	u32 prev_bw1 = ca->bw_win[1];
@@ -265,7 +265,7 @@ static void roccet_v2_reset(struct sock *sk, struct roccetv2tcp *ca, bool preser
 	u32 prev_min_rtt = ca->curr_min_rtt;
 	u16 prev_extra = ca->extra_acked;
 
-	memset(ca, 0, sizeof(struct roccetv2tcp));
+	memset(ca, 0, sizeof(struct roccet_plus_tcp));
 
 	ca->curr_min_rtt = (preserve_model && prev_min_rtt != 0 && prev_min_rtt != U32_MAX) ?
 			   prev_min_rtt : U32_MAX;
@@ -283,19 +283,19 @@ static void roccet_v2_reset(struct sock *sk, struct roccetv2tcp *ca, bool preser
 	ca->next_rtt_delivered = tcp_sk(sk)->delivered;
 	ca->state = LAUNCH;
 	ca->cycle_phase = CYCLE_CRUISE;
-	roccet_v2_set_next_min_rtt_probe_ts(ca);
+	roccet_plus_set_next_min_rtt_probe_ts(ca);
 }
 
-static void roccet_v2_init(struct sock *sk)
+static void roccet_plus_init(struct sock *sk)
 {
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
-	roccet_v2_reset(sk, ca, false);
+	roccet_plus_reset(sk, ca, false);
 	cmpxchg(&sk->sk_pacing_status, SK_PACING_NONE, SK_PACING_NEEDED);
-	roccet_v2_init_pacing_from_rtt(sk);
+	roccet_plus_init_pacing_from_rtt(sk);
 }
 
-static bool roccet_v2_loss_rate_high(u32 delivered, u32 losses)
+static bool roccet_plus_loss_rate_high(u32 delivered, u32 losses)
 {
 	u32 thresh = clamp_t(u32, READ_ONCE(loss_thresh_pct), 1U, 20U);
 
@@ -306,7 +306,7 @@ static bool roccet_v2_loss_rate_high(u32 delivered, u32 losses)
 	return (u64)losses * 100ULL > (u64)(delivered + losses) * thresh;
 }
 
-static void roccet_v2_enter_orbiter(struct roccetv2tcp *ca, enum roccet_v2_cycle_phase phase)
+static void roccet_plus_enter_orbiter(struct roccet_plus_tcp *ca, enum roccet_plus_cycle_phase phase)
 {
 	ca->state = ORBITER;
 	ca->cycle_phase = phase;
@@ -314,11 +314,11 @@ static void roccet_v2_enter_orbiter(struct roccetv2tcp *ca, enum roccet_v2_cycle
 	ca->probe_up_extended = 0;
 }
 
-static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs)
+static void roccet_plus_update_model(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
-	u32 cur_max_bw = roccet_v2_max_bw(ca);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
+	u32 cur_max_bw = roccet_plus_max_bw(ca);
 	u64 bw64;
 	u32 bw = 0;
 	bool spike_sample;
@@ -350,7 +350,7 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 	/* Compute delivery rate; guard against micro-interval Wi-Fi A-MPDU ACK compression */
 	spike_sample = (cur_max_bw > 0 && rs->interval_us < 250 && rs->delivered < 4);
 	if (!spike_sample) {
-		bw64 = div64_u64((u64)rs->delivered << ROCCET_V2_BW_SCALE,
+		bw64 = div64_u64((u64)rs->delivered << ROCCET_PLUS_BW_SCALE,
 				 (u64)rs->interval_us);
 		bw = (u32)min_t(u64, bw64, U32_MAX);
 	}
@@ -367,9 +367,9 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 
 	/* Clamp bw_lo/inflight_hi AT MOST ONCE per RTT (prevents 0.93^N collapse) */
 	if (rs->losses > 0 && !ca->loss_in_round &&
-	    roccet_v2_loss_rate_high(ca->round_delivered, ca->round_losses)) {
-		u32 eff = roccet_v2_eff_bw(ca);
-		u32 mbw = roccet_v2_max_bw(ca);
+	    roccet_plus_loss_rate_high(ca->round_delivered, ca->round_losses)) {
+		u32 eff = roccet_plus_eff_bw(ca);
+		u32 mbw = roccet_plus_max_bw(ca);
 		u32 inflight = max_t(u32, rs->prior_in_flight, tcp_packets_in_flight(tp));
 
 		ca->loss_in_round = 1;
@@ -385,7 +385,7 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 		}
 		if (ca->state != LAUNCH && inflight > TCP_INIT_CWND) {
 			u32 cap_in = max_t(u32,
-					   roccet_v2_bdp_bw(mbw, ca->curr_min_rtt,
+					   roccet_plus_bdp_bw(mbw, ca->curr_min_rtt,
 							    115, TCP_INIT_CWND),
 					   (inflight * 92) / 100);
 
@@ -398,7 +398,7 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 	if (ca->round_start) {
 		if (!ca->loss_in_round && !rs->is_app_limited) {
 			if (ca->bw_lo > 0) {
-				u32 mbw = roccet_v2_max_bw(ca);
+				u32 mbw = roccet_plus_max_bw(ca);
 				u32 grown = (u32)min_t(u64,
 						       ((u64)ca->bw_lo * 104) / 100,
 						       U32_MAX);
@@ -418,15 +418,15 @@ static void roccet_v2_update_model(struct sock *sk, const struct rate_sample *rs
 	}
 }
 
-static void roccet_v2_update_min_rtt(struct roccetv2tcp *ca)
+static void roccet_plus_update_min_rtt(struct roccet_plus_tcp *ca)
 {
 	if (ca->curr_rtt < ca->curr_min_rtt) {
 		ca->curr_min_rtt = max(ca->curr_rtt, 1U);
-		roccet_v2_set_next_min_rtt_probe_ts(ca);
+		roccet_plus_set_next_min_rtt_probe_ts(ca);
 	}
 }
 
-static void roccet_v2_update_srrtt(struct roccetv2tcp *ca)
+static void roccet_plus_update_srrtt(struct roccet_plus_tcp *ca)
 {
 	u64 rrtt;
 
@@ -439,16 +439,16 @@ static void roccet_v2_update_srrtt(struct roccetv2tcp *ca)
 
 	rrtt = div_u64(100 * (u64)(ca->curr_rtt - ca->curr_min_rtt),
 		       ca->curr_min_rtt);
-	ca->curr_srrtt = div_u64((100 - ROCCET_V2_ALPHA_TIMES_100) *
+	ca->curr_srrtt = div_u64((100 - ROCCET_PLUS_ALPHA_TIMES_100) *
 				 (u64)ca->curr_srrtt +
-				 ROCCET_V2_ALPHA_TIMES_100 * rrtt, 100);
+				 ROCCET_PLUS_ALPHA_TIMES_100 * rrtt, 100);
 }
 
-static u32 roccet_v2_target_cwnd(struct sock *sk, u32 gain_pct)
+static u32 roccet_plus_target_cwnd(struct sock *sk, u32 gain_pct)
 {
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
-	u32 tso_budget = 3 * roccet_v2_tso_segs_goal(sk);
-	u32 cwnd = roccet_v2_bdp_bw(roccet_v2_max_bw(ca), ca->curr_min_rtt,
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
+	u32 tso_budget = 3 * roccet_plus_tso_segs_goal(sk);
+	u32 cwnd = roccet_plus_bdp_bw(roccet_plus_max_bw(ca), ca->curr_min_rtt,
 				    gain_pct, TCP_INIT_CWND) +
 		   ca->extra_acked + tso_budget;
 
@@ -458,11 +458,11 @@ static u32 roccet_v2_target_cwnd(struct sock *sk, u32 gain_pct)
 	return clamp_t(u32, cwnd, TCP_INIT_CWND, tcp_sk(sk)->snd_cwnd_clamp);
 }
 
-static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *rs, u32 now)
+static void roccet_plus_launch_update(struct sock *sk, const struct rate_sample *rs, u32 now)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
-	u32 eff_bw = roccet_v2_eff_bw(ca);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
+	u32 eff_bw = roccet_plus_eff_bw(ca);
 	bool bw_plateau = false;
 	bool delay_exit = false;
 	bool loss_exit = false;
@@ -495,7 +495,7 @@ static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *r
 		loss_exit = true;
 
 	if (bw_plateau || delay_exit || loss_exit) {
-		u32 target = roccet_v2_target_cwnd(sk, 150);
+		u32 target = roccet_plus_target_cwnd(sk, 150);
 
 		ca->full_bw_reached = 1;
 		tp->snd_cwnd = min(tp->snd_cwnd, target);
@@ -504,14 +504,14 @@ static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *r
 		if (delay_exit || loss_exit)
 			ca->state = DRAIN;
 		else
-			roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+			roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 		return;
 	}
 
 	/* Direct BBRv3-style LAUNCH growth (ignores snd_ssthresh so 1 loss never freezes ramp) */
 	if (rs->acked_sacked > 0) {
 		u32 curr_cwnd = tp->snd_cwnd;
-		u32 target = roccet_v2_target_cwnd(sk, 250);
+		u32 target = roccet_plus_target_cwnd(sk, 250);
 
 		if (curr_cwnd < target || curr_cwnd < 2 * TCP_INIT_CWND) {
 			curr_cwnd += rs->acked_sacked;
@@ -520,16 +520,16 @@ static void roccet_v2_launch_update(struct sock *sk, const struct rate_sample *r
 	}
 }
 
-static void roccet_v2_orbiter_update(struct sock *sk, const struct rate_sample *rs, u32 now)
+static void roccet_plus_orbiter_update(struct sock *sk, const struct rate_sample *rs, u32 now)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	u32 cap_pct = clamp_t(u32, READ_ONCE(bdp_cwnd_cap_pct), 120U, 300U);
 	u32 c_rounds = clamp_t(u32, READ_ONCE(cruise_rounds), 2U, 12U);
 	u32 target, curr_cwnd;
 
 	/* Periodic min_rtt probe every probe_interval_ms */
-	if (!time_between32(now, ca->next_min_rtt_probe - 2 * roccet_v2_probe_interval_us(),
+	if (!time_between32(now, ca->next_min_rtt_probe - 2 * roccet_plus_probe_interval_us(),
 				 ca->next_min_rtt_probe) &&
 	    ca->curr_rtt != U32_MAX) {
 		ca->state = RTT_PROBE_ENTER;
@@ -563,7 +563,7 @@ static void roccet_v2_orbiter_update(struct sock *sk, const struct rate_sample *
 				ca->probe_up_extended = 1;
 			} else {
 				/* Flip 2-window filter AFTER probing full link capacity */
-				roccet_v2_advance_bw_window(ca);
+				roccet_plus_advance_bw_window(ca);
 				ca->cycle_phase = CYCLE_PROBE_DOWN;
 				ca->cycle_rounds = 0;
 				ca->probe_up_extended = 0;
@@ -591,7 +591,7 @@ static void roccet_v2_orbiter_update(struct sock *sk, const struct rate_sample *
 	}
 
 	/* Keep cwnd provisioned (extra headroom during PROBE_UP so probing is never cwnd-bound) */
-	target = roccet_v2_target_cwnd(sk,
+	target = roccet_plus_target_cwnd(sk,
 			(ca->cycle_phase == CYCLE_PROBE_UP) ? max(cap_pct, 260U) : cap_pct);
 	curr_cwnd = tp->snd_cwnd;
 	if (curr_cwnd < target) {
@@ -602,35 +602,35 @@ static void roccet_v2_orbiter_update(struct sock *sk, const struct rate_sample *
 	}
 }
 
-static void roccet_v2_drain_update(struct sock *sk, u32 now)
+static void roccet_plus_drain_update(struct sock *sk, u32 now)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
-	if (!time_between32(now, ca->roccet_last_event_time_us - roccet_v2_drain_us(),
-				 ca->roccet_last_event_time_us + roccet_v2_drain_us()) ||
-	    (roccet_v2_eff_bw(ca) > 0 &&
-	     tcp_packets_in_flight(tp) <= roccet_v2_bdp(ca, 100, TCP_INIT_CWND))) {
-		roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+	if (!time_between32(now, ca->roccet_last_event_time_us - roccet_plus_drain_us(),
+				 ca->roccet_last_event_time_us + roccet_plus_drain_us()) ||
+	    (roccet_plus_eff_bw(ca) > 0 &&
+	     tcp_packets_in_flight(tp) <= roccet_plus_bdp(ca, 100, TCP_INIT_CWND))) {
+		roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 	}
 }
 
-static void roccet_v2_enter_min_rtt_probe(struct sock *sk, u32 now)
+static void roccet_plus_enter_min_rtt_probe(struct sock *sk, u32 now)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	u32 interval, probe_cwnd;
 
 	if (ca->curr_rtt == U32_MAX) {
-		roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+		roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 		return;
 	}
 
 	interval = min_t(u32, ca->curr_rtt,
-			 ROCCET_V2_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC);
-	interval = max_t(u32, roccet_v2_probe_min_us(), interval);
+			 ROCCET_PLUS_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC);
+	interval = max_t(u32, roccet_plus_probe_min_us(), interval);
 
-	probe_cwnd = min(roccet_v2_bdp(ca, 75, 4U),
+	probe_cwnd = min(roccet_plus_bdp(ca, 75, 4U),
 			 max_t(u32, (tp->snd_cwnd * 3) / 4, 4U));
 
 	ca->probe_min_rtt_until = now + interval;
@@ -643,14 +643,14 @@ static void roccet_v2_enter_min_rtt_probe(struct sock *sk, u32 now)
 	ca->state = RTT_PROBE;
 }
 
-static void roccet_v2_min_rtt_probe(struct sock *sk, u32 now)
+static void roccet_plus_min_rtt_probe(struct sock *sk, u32 now)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
 	if (ca->rtt_probe_timers_set &&
 	    time_between32(now, ca->probe_min_rtt_until -
-				ROCCET_V2_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC,
+				ROCCET_PLUS_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC,
 				ca->probe_min_rtt_until))
 		return;
 
@@ -661,33 +661,33 @@ static void roccet_v2_min_rtt_probe(struct sock *sk, u32 now)
 	ca->state = RTT_PROBE_REFILL;
 }
 
-static void roccet_v2_rtt_probe_refill(struct roccetv2tcp *ca, u32 now)
+static void roccet_plus_rtt_probe_refill(struct roccet_plus_tcp *ca, u32 now)
 {
 	if (!time_between32(now, ca->refill_until -
-				 ROCCET_V2_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC,
+				 ROCCET_PLUS_MAX_PROBE_INTERVAL_MS * USEC_PER_MSEC,
 				 ca->refill_until)) {
 		ca->probe_min_rtt_until = 0;
 		ca->refill_until = 0;
 		ca->rtt_probe_timers_set = 0;
-		roccet_v2_set_next_min_rtt_probe_ts(ca);
-		roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+		roccet_plus_set_next_min_rtt_probe_ts(ca);
+		roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 	}
 }
 
-static void roccet_v2_update_pacing_rate(struct sock *sk)
+static void roccet_plus_update_pacing_rate(struct sock *sk)
 {
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
-	u32 bw = roccet_v2_eff_bw(ca);
+	u32 bw = roccet_plus_eff_bw(ca);
 	u64 rate;
 	u32 pct;
 
 	if (unlikely(!ca->has_seen_rtt && tp->srtt_us))
-		roccet_v2_init_pacing_from_rtt(sk);
+		roccet_plus_init_pacing_from_rtt(sk);
 
 	if (bw > 0) {
 		/* Exact MSS-based bytes/sec pacing (matches BBRv3 unit precision) */
-		u64 base_rate = ((u64)bw * tp->mss_cache * USEC_PER_SEC) >> ROCCET_V2_BW_SCALE;
+		u64 base_rate = ((u64)bw * tp->mss_cache * USEC_PER_SEC) >> ROCCET_PLUS_BW_SCALE;
 
 		if (ca->state == DRAIN || ca->state == RTT_PROBE) {
 			pct = clamp_t(u32, READ_ONCE(drain_pacing_pct), 50U, 100U);
@@ -719,31 +719,31 @@ static void roccet_v2_update_pacing_rate(struct sock *sk)
 	}
 }
 
-static u32 roccet_v2_recalc_ssthresh(struct sock *sk)
+static u32 roccet_plus_recalc_ssthresh(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	u32 cwnd = tp->snd_cwnd;
 
 	if (ca->state == LAUNCH && !ca->full_bw_reached)
 		return TCP_INFINITE_SSTHRESH;
 
-	if (roccet_v2_is_wireless_loss(ca)) {
-		u32 wbeta = clamp_t(u32, READ_ONCE(wireless_beta), 512U, ROCCET_V2_BETA_SCALE);
+	if (roccet_plus_is_wireless_loss(ca)) {
+		u32 wbeta = clamp_t(u32, READ_ONCE(wireless_beta), 512U, ROCCET_PLUS_BETA_SCALE);
 
-		return max_t(u32, (cwnd * wbeta) / ROCCET_V2_BETA_SCALE,
+		return max_t(u32, (cwnd * wbeta) / ROCCET_PLUS_BETA_SCALE,
 			     TCP_INIT_CWND);
 	}
 	return max_t(u32,
 		     (cwnd * clamp_t(u32, READ_ONCE(beta), 512U,
-				     ROCCET_V2_BETA_SCALE)) /
-		     ROCCET_V2_BETA_SCALE, TCP_INIT_CWND);
+				     ROCCET_PLUS_BETA_SCALE)) /
+		     ROCCET_PLUS_BETA_SCALE, TCP_INIT_CWND);
 }
 
-static u32 roccet_v2_undo_cwnd(struct sock *sk)
+static u32 roccet_plus_undo_cwnd(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
 	/* Spurious loss: clear loss clamps & snap back immediately */
 	ca->bw_lo = 0;
@@ -751,39 +751,39 @@ static u32 roccet_v2_undo_cwnd(struct sock *sk)
 	return max(tp->snd_cwnd, ca->prior_cwnd);
 }
 
-static void roccet_v2_cwnd_event(struct sock *sk, enum tcp_ca_event event)
+static void roccet_plus_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
 	if (event == CA_EVENT_TX_START && tp->app_limited) {
 		/* Restart smoothly from idle without slashing cwnd on short idle */
 		ca->bw_lo = 0;
 		ca->inflight_hi = 0;
 		if (ca->state == DRAIN)
-			roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+			roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 	}
 }
 
-static void roccet_v2_state(struct sock *sk, u8 new_state)
+static void roccet_plus_state(struct sock *sk, u8 new_state)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
 	if (new_state == TCP_CA_Loss) {
 		/* Preserve max_bw & min_rtt across RTO for instant 0-bar Wi-Fi recovery */
-		u32 resume_cwnd = roccet_v2_bdp(ca, 50, TCP_INIT_CWND);
+		u32 resume_cwnd = roccet_plus_bdp(ca, 50, TCP_INIT_CWND);
 
 		resume_cwnd = clamp_t(u32, resume_cwnd, TCP_INIT_CWND, tp->snd_cwnd_clamp);
-		roccet_v2_reset(sk, ca, true);
+		roccet_plus_reset(sk, ca, true);
 		tp->snd_cwnd = resume_cwnd;
 		WRITE_ONCE(tp->snd_ssthresh, max(tp->snd_ssthresh, resume_cwnd));
 	}
 }
 
-static void roccet_v2_acked(struct sock *sk, const struct ack_sample *sample)
+static void roccet_plus_acked(struct sock *sk, const struct ack_sample *sample)
 {
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 
 	if (sample->rtt_us <= 0)
 		return;
@@ -792,18 +792,18 @@ static void roccet_v2_acked(struct sock *sk, const struct ack_sample *sample)
 	ca->curr_rtt = sample->rtt_us;
 }
 
-static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
+static void roccet_plus_control(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct roccetv2tcp *ca = inet_csk_ca(sk);
+	struct roccet_plus_tcp *ca = inet_csk_ca(sk);
 	u8 ca_state = inet_csk(sk)->icsk_ca_state;
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 
-	roccet_v2_update_model(sk, rs);
+	roccet_plus_update_model(sk, rs);
 
 	if (rs->acked_sacked > 0) {
-		roccet_v2_update_min_rtt(ca);
-		roccet_v2_update_srrtt(ca);
+		roccet_plus_update_min_rtt(ca);
+		roccet_plus_update_srrtt(ca);
 	}
 
 	/* BBRv3-style packet conservation during TCP_CA_Recovery */
@@ -822,7 +822,7 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 			cwnd = max_t(u32, tp->snd_cwnd - min(tp->snd_cwnd, (u32)rs->losses), 1U);
 			cwnd = max(cwnd, tcp_packets_in_flight(tp) + max(rs->acked_sacked, 1U));
 		} else {
-			u32 cap = roccet_v2_target_cwnd(sk,
+			u32 cap = roccet_plus_target_cwnd(sk,
 				clamp_t(u32, READ_ONCE(bdp_cwnd_cap_pct), 120U, 300U));
 
 			cwnd = max(tp->snd_cwnd,
@@ -832,7 +832,7 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 		}
 		cwnd = clamp_t(u32, cwnd, TCP_INIT_CWND, tp->snd_cwnd_clamp);
 		tp->snd_cwnd = cwnd;
-		roccet_v2_update_pacing_rate(sk);
+		roccet_plus_update_pacing_rate(sk);
 		return;
 	} else if (ca->in_recovery) {
 		/* Exiting Recovery: restore cwnd immediately for zero-dip throughput */
@@ -841,7 +841,7 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 		ca->in_recovery = 0;
 		ca->prior_cwnd = 0;
 		if (restore > 0) {
-			u32 cap = roccet_v2_target_cwnd(sk,
+			u32 cap = roccet_plus_target_cwnd(sk,
 				clamp_t(u32, READ_ONCE(bdp_cwnd_cap_pct), 120U, 300U));
 			u32 cwnd = max(tp->snd_cwnd, min(restore, cap));
 
@@ -851,60 +851,60 @@ static void roccet_v2_control(struct sock *sk, const struct rate_sample *rs)
 
 	switch (ca->state) {
 	case LAUNCH:
-		roccet_v2_launch_update(sk, rs, now);
+		roccet_plus_launch_update(sk, rs, now);
 		break;
 	case ORBITER:
-		roccet_v2_orbiter_update(sk, rs, now);
+		roccet_plus_orbiter_update(sk, rs, now);
 		break;
 	case DRAIN:
-		roccet_v2_drain_update(sk, now);
+		roccet_plus_drain_update(sk, now);
 		break;
 	case RTT_PROBE_ENTER:
-		roccet_v2_enter_min_rtt_probe(sk, now);
+		roccet_plus_enter_min_rtt_probe(sk, now);
 		break;
 	case RTT_PROBE:
-		roccet_v2_min_rtt_probe(sk, now);
+		roccet_plus_min_rtt_probe(sk, now);
 		break;
 	case RTT_PROBE_REFILL:
-		roccet_v2_rtt_probe_refill(ca, now);
+		roccet_plus_rtt_probe_refill(ca, now);
 		break;
 	default:
-		roccet_v2_enter_orbiter(ca, CYCLE_CRUISE);
+		roccet_plus_enter_orbiter(ca, CYCLE_CRUISE);
 		break;
 	}
 
-	roccet_v2_update_pacing_rate(sk);
+	roccet_plus_update_pacing_rate(sk);
 }
 
-static struct tcp_congestion_ops roccet_v2_tcp __read_mostly = {
+static struct tcp_congestion_ops roccet_plus_tcp __read_mostly = {
 	.flags		= TCP_CONG_NON_RESTRICTED,
-	.init		= roccet_v2_init,
-	.ssthresh	= roccet_v2_recalc_ssthresh,
-	.set_state	= roccet_v2_state,
-	.undo_cwnd	= roccet_v2_undo_cwnd,
-	.cwnd_event	= roccet_v2_cwnd_event,
-	.pkts_acked	= roccet_v2_acked,
-	.cong_control	= roccet_v2_control,
-	.sndbuf_expand	= roccet_v2_sndbuf_expand,
-	.min_tso_segs	= roccet_v2_min_tso_segs,
+	.init		= roccet_plus_init,
+	.ssthresh	= roccet_plus_recalc_ssthresh,
+	.set_state	= roccet_plus_state,
+	.undo_cwnd	= roccet_plus_undo_cwnd,
+	.cwnd_event	= roccet_plus_cwnd_event,
+	.pkts_acked	= roccet_plus_acked,
+	.cong_control	= roccet_plus_control,
+	.sndbuf_expand	= roccet_plus_sndbuf_expand,
+	.min_tso_segs	= roccet_plus_min_tso_segs,
 	.owner		= THIS_MODULE,
-	.name		= "roccet_v2",
+	.name		= "roccet+",
 };
 
-static int __init roccet_v2_register(void)
+static int __init roccet_plus_register(void)
 {
-	BUILD_BUG_ON(sizeof(struct roccetv2tcp) > ICSK_CA_PRIV_SIZE);
-	return tcp_register_congestion_control(&roccet_v2_tcp);
+	BUILD_BUG_ON(sizeof(struct roccet_plus_tcp) > ICSK_CA_PRIV_SIZE);
+	return tcp_register_congestion_control(&roccet_plus_tcp);
 }
 
-static void __exit roccet_v2_unregister(void)
+static void __exit roccet_plus_unregister(void)
 {
-	tcp_unregister_congestion_control(&roccet_v2_tcp);
+	tcp_unregister_congestion_control(&roccet_plus_tcp);
 }
 
-module_init(roccet_v2_register);
-module_exit(roccet_v2_unregister);
+module_init(roccet_plus_register);
+module_exit(roccet_plus_unregister);
 
 MODULE_AUTHOR("Hafidz Muzakky <ais.muzakky@gmail.com>");
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("ROCCET v2 TCP (Precision Delivery-Rate & srRTT Hybrid)");
+MODULE_DESCRIPTION("ROCCET+ TCP (Precision Delivery-Rate & srRTT Hybrid)");
