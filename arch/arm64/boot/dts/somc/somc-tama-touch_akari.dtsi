@@ -18,3 +18,8 @@
 		access_test = <0>;
 	};
 };
+
+/* Akari uses clearpad, not the Synaptics TCM touchscreen. */
+&synaptics_tcm {
+	status = "disabled";
+};
