@@ -138,6 +138,14 @@ ifeq ($(cc-name),clang)
 KBUILD_CFLAGS += $(call cc-disable-warning, asm-operand-widths)
 endif
 
+ifeq ($(CONFIG_ARCH_SDM845), y)
+# SDM845 uses Kryo 385 Gold/Silver cores (Cortex-A75/A55), which share the
+# ARMv8.2-A ISA with CRC and crypto extensions.
+KBUILD_CFLAGS	+= $(call cc-option,-march=armv8.2-a+crc+crypto)
+# Tune instruction scheduling for the Cortex-A75 performance cluster.
+KBUILD_CFLAGS	+= $(call cc-option,-mtune=cortex-a75)
+endif
+
 # KASAN_SHADOW_OFFSET = VA_START + (1 << (VA_BITS - 3)) - (1 << 61)
 # in 32-bit arithmetic
 KASAN_SHADOW_OFFSET := $(shell printf "0x%08x00000000\n" $$(( \
