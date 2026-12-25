@@ -5911,6 +5911,12 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int task_new = flags & ENQUEUE_WAKEUP_NEW;
 #endif
 	int idle_h_nr_running = idle_policy(p->policy);
+	bool task_delayed = p->se.sched_delayed;
+	/*
+	 * A delayed task was already removed from h_nr_runnable when it slept.
+	 * Moving or restoring it must not make it runnable again.
+	 */
+	int h_nr_runnable_delta = task_delayed ? 0 : 1;
 	u64 slice = 0;
 
 #ifdef CONFIG_SCHED_WALT
@@ -5921,8 +5927,13 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * the cfs_rq utilization to select a frequency.
 	 * Let's add the task's estimated utilization to the cfs_rq's
 	 * estimated utilization, before we update schedutil.
+	 *
+	 * A delayed task was already removed from util_est when it slept, so
+	 * do not account it again while it is being migrated or restored.
 	 */
-	util_est_enqueue(&rq->cfs, p);
+	if (!(task_delayed && (task_on_rq_migrating(p) ||
+			       (flags & ENQUEUE_RESTORE))))
+		util_est_enqueue(&rq->cfs, p);
 
 	if (flags & ENQUEUE_DELAYED) {
 		requeue_delayed_entity(se);
@@ -5956,7 +5967,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		slice = cfs_rq_min_slice(cfs_rq);
 
 		cfs_rq->h_nr_running++;
-		cfs_rq->h_nr_runnable++;
+		cfs_rq->h_nr_runnable += h_nr_runnable_delta;
 		cfs_rq->idle_h_nr_running += idle_h_nr_running;
 		walt_inc_cfs_rq_stats(cfs_rq, p);
 
@@ -5980,7 +5991,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		slice = cfs_rq_min_slice(cfs_rq);
 
 		cfs_rq->h_nr_running++;
-		cfs_rq->h_nr_runnable++;
+		cfs_rq->h_nr_runnable += h_nr_runnable_delta;
 		cfs_rq->idle_h_nr_running += idle_h_nr_running;
 
 		/* end evaluation on encountering a throttled cfs_rq */
@@ -6012,8 +6023,13 @@ enqueue_throttle:
 	 *    such a more complex solution.
 	 * Thus, for the time being we go for the simple solution and boost
 	 * also for throttled RQs.
+	 *
+	 * Delayed tasks were already unaccounted on sleep; only re-account
+	 * them once they are no longer delayed (ENQUEUE_DELAYED wakeup or
+	 * requeue in the enqueue loop above).
 	 */
-	schedtune_enqueue_task(p, cpu_of(rq));
+	if (!p->se.sched_delayed)
+		schedtune_enqueue_task(p, cpu_of(rq));
 
 	if (!se) {
 		if (!task_new && !rq->rd->overutilized &&
@@ -6144,16 +6160,20 @@ throttled:
  */
 static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 {
-	if (!p->se.sched_delayed) {
+	if (!(p->se.sched_delayed && (task_on_rq_migrating(p) ||
+				      (flags & DEQUEUE_SAVE))))
 		util_est_dequeue(&rq->cfs, p);
 #ifdef CONFIG_SMP
+	if (!p->se.sched_delayed)
 		schedtune_dequeue_task(p, cpu_of(rq));
 #endif
+
+	if (dequeue_entities(rq, &p->se, flags) < 0) {
+		util_est_update(&rq->cfs, p, DEQUEUE_SLEEP);
+		return false;
 	}
 
 	util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
-	if (dequeue_entities(rq, &p->se, flags) < 0)
-		return false;
 
 	/*
 	 * Must not reference @p after dequeue_entities(DEQUEUE_DELAYED).
