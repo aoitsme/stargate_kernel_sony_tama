@@ -410,7 +410,7 @@ LINUXINCLUDE	+= $(filter-out $(LINUXINCLUDE),$(USERINCLUDE))
 
 KBUILD_AFLAGS   := -D__ASSEMBLY__
 KBUILD_CFLAGS   := -Wall -Wundef -Wstrict-prototypes -Wno-trigraphs \
-		   -fno-strict-aliasing -fno-common -fshort-wchar \
+		   -fno-common -fshort-wchar \
 		   -Werror-implicit-function-declaration \
 		   -Wno-format-security \
 		   -std=gnu89
@@ -703,7 +703,6 @@ KBUILD_CFLAGS	+= -mllvm -polly \
                    -mllvm -polly-invariant-load-hoisting
 endif
 
-KBUILD_CFLAGS	+= $(call cc-option,-fno-delete-null-pointer-checks,)
 KBUILD_CFLAGS	+= $(call cc-disable-warning,frame-address,)
 KBUILD_CFLAGS	+= $(call cc-disable-warning, format-truncation)
 KBUILD_CFLAGS	+= $(call cc-disable-warning, format-overflow)
@@ -766,8 +765,12 @@ endif
 ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
 KBUILD_CFLAGS   += -Os
 else
-KBUILD_CFLAGS   += -O2
+KBUILD_CFLAGS   += -O3
 endif
+
+# Preserve kernel assumptions even when a higher optimization level is used.
+KBUILD_CFLAGS	+= $(call cc-option,-fno-strict-aliasing,)
+KBUILD_CFLAGS	+= $(call cc-option,-fno-delete-null-pointer-checks,)
 
 # Initialize all stack variables with a zero value.
 # Future support for zero initialization is still being debated, see
