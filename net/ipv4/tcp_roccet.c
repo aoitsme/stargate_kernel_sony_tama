@@ -833,8 +833,9 @@ static void roccet_launch_update(struct sock *sk, u32 acked)
 		} else {
 			new_cwnd = tp->snd_cwnd - (tp->snd_cwnd / 3);
 		}
-		tp->snd_cwnd = min(max_t(u32, new_cwnd, TCP_INIT_CWND),
-				  tp->snd_cwnd_clamp);
+		/* A small post-timeout window must not grow on LAUNCH exit. */
+		new_cwnd = max_t(u32, new_cwnd, TCP_INIT_CWND);
+		tp->snd_cwnd = min3(new_cwnd, tp->snd_cwnd, tp->snd_cwnd_clamp);
 		WRITE_ONCE(tp->snd_ssthresh, tp->snd_cwnd);
 		ca->roccet_last_event_time_us = now;
 		ca->last_event_time_set = true;
@@ -1004,7 +1005,7 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 	 * On ECN this is set later on in roccet_state()
 	 */
 	if (ca->state == LAUNCH)
-		return cwnd;
+		return max(cwnd, 2U);
 
 	ca->epoch_start = 0;	/* end of epoch */
 
@@ -1192,10 +1193,8 @@ static void roccet_state(struct sock *sk, u8 new_state)
 	enum roccet_state prev_state = ca->state;
 
 	if (new_state == TCP_CA_Loss) {
+		/* TCP already selected the loss window and threshold. */
 		roccet_reset(sk, ca);
-		tp->snd_cwnd = min_t(u32, TCP_INIT_CWND, tp->snd_cwnd_clamp);
-		WRITE_ONCE(tp->snd_ssthresh,
-			   max(tp->snd_ssthresh, tp->snd_cwnd));
 	} else if (tcp_in_cwnd_reduction(sk)) {
 		/* In this case we don't want a further window reduction */
 	} else if (new_state == TCP_CA_CWR) {
