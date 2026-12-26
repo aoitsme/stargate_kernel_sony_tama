@@ -83,30 +83,34 @@ struct roccettcp {
 	u32 roccet_last_event_time_us;	/* The last time ROCCET was triggered */
 	u32 curr_min_rtt;	/* The current observed minRTT */
 	u32 next_min_rtt_probe;	/* Next time to probe the minRTT */
-	u32 probe_min_rtt_until;	/* End of minRTT probing period.
-					 * Set while in RTT_PROBE states
-					 */
-	u32 refill_until;	/* End of pipe refill after minRTT probe.
-				 * Set while in RTT_PROBE states
-				 */
-	u32 cwnd_before_min_rtt_probe;	/* cwnd before min RTT probing. */
 	u32 curr_srrtt;	/* srRTT calculated based on the latest ACK */
-	u32 next_srrtt_check_ts;	/* Next check for srRTT */
 	u32 last_rtt;	/* sample rtt of previous round.
 			 * Used for jitter calculation
 			 */
 
-	u32 interval_snd_seq_start;
-	u32 interval_una_seq_start;
+	/* Each phase initializes its own data on entry. */
+	union {
+		struct {
+			u32 last_ack_rate_time;
+			u16 ack_rate_last_rate;
+			u16 curr_ack_rate;
+			u16 ack_rate_cnt;
+		};
+		struct {
+			u32 next_srrtt_check_ts;
+			u32 interval_snd_seq_start;
+			u32 interval_una_seq_start;
+		};
+		struct {
+			u32 probe_min_rtt_until;
+			u32 refill_until;
+			u32 cwnd_before_min_rtt_probe;
+		};
+	};
 
 	u32 ack_carry_over;	/* Used to carry over leftover acks from
 				 * LAUNCH to ORBITER
 				 */
-
-	u32 last_ack_rate_time;	/* Timestamp of the last ACK-rate */
-	u16 ack_rate_last_rate;	/* Last ACK-rate */
-	u16 curr_ack_rate;	/* Current ACK-rate */
-	u16 ack_rate_cnt;	/* Used for counting acks */
 
 	enum roccet_state state : 3; /* Current operating state of roccet */
 	bool initial_limit_reached: 1;	/* Set to true after the connection
@@ -241,7 +245,7 @@ static void param_precompute(void)
 	do_div(cube_factor, bic_scale * 10);
 }
 
-static void roccet_reset(struct sock *sk, struct roccettcp *ca)
+static void roccet_reset(struct roccettcp *ca)
 {
 	/* Save previous state for parameters that should not be reset */
 	bool prev_initial_limit_reached = ca->initial_limit_reached;
@@ -270,9 +274,6 @@ static void roccet_reset(struct sock *sk, struct roccettcp *ca)
 	 */
 	ca->last_ack_rate_time = jiffies_to_usecs(tcp_jiffies32);
 
-	ca->interval_snd_seq_start = tcp_sk(sk)->snd_nxt;
-	ca->interval_una_seq_start = tcp_sk(sk)->snd_una;
-
 	/* Start state is LAUNCH */
 	ca->state = LAUNCH;
 
@@ -285,7 +286,7 @@ static void roccet_init(struct sock *sk)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
 
-	roccet_reset(sk, ca);
+	roccet_reset(ca);
 
 	/* Reset some parameters here, so they only get set during init */
 	ca->initial_limit_reached = false;
@@ -1144,8 +1145,6 @@ static void roccet_handle_state_transitions(struct sock *sk,
 	if ((prev_state == RTT_PROBE_ENTER || prev_state == RTT_PROBE ||
 	     prev_state == RTT_PROBE_REFILL) &&
 	    (ca->state != RTT_PROBE && ca->state != RTT_PROBE_REFILL)) {
-		ca->probe_min_rtt_until = 0;
-		ca->refill_until = 0;
 		ca->rtt_probe_timers_set = false;
 	}
 }
@@ -1158,7 +1157,7 @@ static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 
 	if (event == CA_EVENT_CWND_RESTART) {
 		/* tcp_cwnd_restart() sets cwnd and ssthresh after this event. */
-		roccet_reset(sk, ca);
+		roccet_reset(ca);
 		ca->initial_limit_reached = false;
 		return;
 	}
@@ -1190,7 +1189,7 @@ static void roccet_state(struct sock *sk, u8 new_state)
 
 	if (new_state == TCP_CA_Loss) {
 		/* TCP already selected the loss window and threshold. */
-		roccet_reset(sk, ca);
+		roccet_reset(ca);
 	} else if (tcp_in_cwnd_reduction(sk)) {
 		/* In this case we don't want a further window reduction */
 	} else if (new_state == TCP_CA_CWR) {
@@ -1308,10 +1307,15 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 				- 100 * USEC_PER_MSEC,
 				ca->roccet_last_event_time_us
 				+ 100 * USEC_PER_MSEC)) {
-		if (tcp_in_slow_start(tp))
+		if (tcp_in_slow_start(tp)) {
+			ca->last_ack_rate_time = now;
+			ca->ack_rate_last_rate = 0;
+			ca->curr_ack_rate = 0;
+			ca->ack_rate_cnt = 0;
 			ca->state = LAUNCH;
-		else
+		} else {
 			ca->state = ORBITER;
+		}
 	}
 }
 
@@ -1322,12 +1326,10 @@ static void roccet_control(struct sock *sk, const struct rate_sample *rs)
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 	enum roccet_state prev_state = ca->state;
 
-	/* Update ack rate. Even on no new acks/sacks. */
-	update_ack_rate(ca, rs->acked_sacked, now);
-
 	/* Evaluate roccet state */
 	switch (ca->state) {
 	case LAUNCH:
+		update_ack_rate(ca, rs->acked_sacked, now);
 		roccet_launch_update(sk, rs->acked_sacked);
 		break;
 	case ORBITER:
