@@ -162,12 +162,16 @@ MODULE_PARM_DESC(bic_scale,
 module_param(tcp_friendliness, int, 0644);
 MODULE_PARM_DESC(tcp_friendliness, "turn on/off tcp friendliness");
 
-/* Check & set the new beta parameter candidate value.
- */
+static u32 roccet_beta_scale(int value)
+{
+	return 8 * (BICTCP_BETA_SCALE + value) / 3 /
+		(BICTCP_BETA_SCALE - value);
+}
+
 static int beta_param_set(const char *val, const struct kernel_param *kp)
 {
 	int beta_candidate;
-	int ret = kstrtoint(val, 10, &beta_candidate);
+	int ret = kstrtoint(val, 0, &beta_candidate);
 
 	if (ret)
 		return ret;
@@ -179,7 +183,9 @@ static int beta_param_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 	}
 
-	return param_set_int(val, kp);
+	WRITE_ONCE(beta, beta_candidate);
+	WRITE_ONCE(beta_scale, roccet_beta_scale(beta_candidate));
+	return 0;
 }
 
 /* Used to check certain roccet parameters used in `param_precompute` in order
@@ -205,18 +211,13 @@ static int param_check(void)
 	return 0;
 }
 
-/* Precompute some values based on the provided params.
- * These are only precomputed during module initialization and are not updated
- * during runtime. Parameter changes at runtime will only affect the next uses
- * of the parameters, but not the precomputed values.
- */
+/* Precompute initial factors. Runtime beta updates refresh beta_scale. */
 static void param_precompute(void)
 {
 	/* Precompute a bunch of the scaling factors that are used per-packet
 	 * based on sRTT of 100ms.
 	 */
-	beta_scale =
-		8 * (BICTCP_BETA_SCALE + beta) / 3 / (BICTCP_BETA_SCALE - beta);
+	beta_scale = roccet_beta_scale(beta);
 
 	cube_rtt_scale = (bic_scale * 10); /* 1024*c/rtt */
 
@@ -458,7 +459,7 @@ static void roccet_min_rtt_probe_ce(struct roccettcp *ca, u32 cwnd)
 		cwnd = ca->cwnd_before_min_rtt_probe;
 
 	ca->cwnd_before_min_rtt_probe =
-		max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+		max((cwnd * READ_ONCE(beta)) / BICTCP_BETA_SCALE, 2U);
 }
 
 /* Do a ROCCET congestion event.
@@ -491,7 +492,7 @@ static void roccet_congestion_event(struct sock *sk, u32 now)
 
 	/* Reduce cwnd by beta */
 	tp->snd_cwnd = min(tp->snd_cwnd_clamp,
-			   max((curr_cwnd * beta) / BICTCP_BETA_SCALE, 2U));
+			   max((curr_cwnd * READ_ONCE(beta)) / BICTCP_BETA_SCALE, 2U));
 
 	/* Re-adjust ssthresh in case of ORBITER Congestion Event */
 	WRITE_ONCE(tp->snd_ssthresh, tp->snd_cwnd);
@@ -778,9 +779,9 @@ static void bictcp_update(struct roccettcp *ca, u32 cwnd,
 tcp_friendliness:
 	/* TCP Friendly */
 	if (tcp_friendliness) {
-		u32 scale = beta_scale;
+		u32 scale = READ_ONCE(beta_scale);
 
-		delta = (cwnd * scale) >> 3;
+		delta = min_t(u64, ((u64)cwnd * scale) >> 3, U32_MAX);
 		if (delta > 0) {
 			while (ca->ack_cnt > delta) { /* update tcp cwnd */
 				ca->ack_cnt -= delta;
@@ -1001,6 +1002,7 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
 	u32 cwnd = tp->snd_cwnd;
+	u32 factor = READ_ONCE(beta);
 
 	/* tcp_enter_loss() does not save prior_cwnd on this kernel. */
 	if (ca->state == RTT_PROBE)
@@ -1017,12 +1019,12 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 
 	/* Wmax and fast convergence */
 	if (cwnd < ca->last_max_cwnd && fast_convergence)
-		ca->last_max_cwnd = (cwnd * (BICTCP_BETA_SCALE + beta))
+		ca->last_max_cwnd = (cwnd * (BICTCP_BETA_SCALE + factor))
 			/ (2 * BICTCP_BETA_SCALE);
 	else
 		ca->last_max_cwnd = cwnd;
 
-	return max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+	return max((cwnd * factor) / BICTCP_BETA_SCALE, 2U);
 }
 
 static u32 roccet_undo_cwnd(struct sock *sk)
@@ -1069,7 +1071,7 @@ static u32 roccet_handle_recovery(struct sock *sk)
 		return cwnd;
 	}
 
-	return max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+	return max((cwnd * READ_ONCE(beta)) / BICTCP_BETA_SCALE, 2U);
 }
 
 /* Checks for state roccet-transitions and performs necessary state (re)sets.
