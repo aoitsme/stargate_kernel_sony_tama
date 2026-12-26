@@ -6867,7 +6867,7 @@ static unsigned long eas_cpu_util(int cpu, unsigned long util,
 	if (perf)
 		limits = uclamp_rq_limits(rq, target ? p : NULL);
 
-	busy = effective_cpu_util(rq, util, capacity, perf ? &limits : NULL);
+	busy = effective_cpu_util(rq, util, capacity, perf ? &limits : NULL, 0);
 	if (perf) {
 		unsigned long runnable = READ_ONCE(rq->cfs.avg.runnable_avg);
 		unsigned long demand = busy;
@@ -6879,7 +6879,7 @@ static unsigned long eas_cpu_util(int cpu, unsigned long util,
 
 		if (sched_use_pelt() && runnable > util)
 			demand = effective_cpu_util(rq, runnable, capacity,
-						    NULL);
+						    NULL, 0);
 		*perf = sugov_effective_cpu_perf(demand, limits);
 		*perf = max(*perf, capacity_min_of(cpu));
 	}

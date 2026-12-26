@@ -255,11 +255,26 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time)
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
 	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
 	unsigned long util, boost;
+	s64 elapsed = time - sg_cpu->last_update;
+	u64 idle_ns = 0;
+
+	/*
+	 * The NOHZ balancer may skip a sibling while its tick is stopped.
+	 * Only age the time since both its last idle clock sample and its
+	 * last governor update. WALT callbacks use a different clock.
+	 */
+	if (IS_ENABLED(CONFIG_NO_HZ_COMMON) && !IS_ENABLED(CONFIG_SCHED_WALT) &&
+	    elapsed > 0 && idle_cpu(sg_cpu->cpu)) {
+		s64 idle = time - u64_u32_load(rq->clock_idle);
+
+		if (idle > 0)
+			idle_ns = min(idle, elapsed);
+	}
 
 	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
 	boost = sugov_iowait_apply(sg_cpu, time, sg_cpu->max);
 	util = cpu_util_cfs_boost(rq);
-	util = effective_cpu_util(rq, util, sg_cpu->max, &limits);
+	util = effective_cpu_util(rq, util, sg_cpu->max, &limits, idle_ns);
 	sg_cpu->bw_min = limits.min;
 
 	return sugov_effective_cpu_perf(max(util, boost), limits);
