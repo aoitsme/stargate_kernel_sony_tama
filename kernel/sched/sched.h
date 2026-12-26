@@ -2642,6 +2642,14 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags)
 static inline void cpufreq_update_util(struct rq *rq, unsigned int flags) {}
 #endif /* CONFIG_CPU_FREQ */
 
+#if defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) && !defined(CONFIG_SCHED_WALT) && \
+	defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_HIGH_RES_TIMERS)
+#define HAVE_SUGOV_UP_RATE_RETRY
+void sugov_wakeup(struct rq *rq);
+#else
+static inline void sugov_wakeup(struct rq *rq) { }
+#endif
+
 struct cpu_perf_limits {
 	unsigned long min;
 	unsigned long max;

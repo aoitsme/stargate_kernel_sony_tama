@@ -12,6 +12,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/cpufreq.h>
+#include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/slab.h>
 #include <trace/events/power.h>
@@ -24,6 +25,7 @@ struct sugov_tunables {
 	unsigned int up_rate_limit_us;
 	unsigned int down_rate_limit_us;
 	bool iowait_boost_enable;
+	bool up_rate_retry;
 };
 
 struct sugov_policy {
@@ -39,6 +41,10 @@ struct sugov_policy {
 	s64 down_rate_delay_ns;
 	unsigned int next_freq;
 	unsigned int cached_raw_freq;
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+	struct hrtimer retry_timer;
+	cpumask_t retry_cpus;
+#endif
 
 	/* The next fields are only needed if fast switch cannot be used. */
 	struct irq_work irq_work;
@@ -127,6 +133,18 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 	return false;
 }
 
+static void sugov_cancel_retry(struct sugov_policy *sg_policy)
+{
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+	if (!cpumask_empty(&sg_policy->retry_cpus)) {
+		cpumask_clear(&sg_policy->retry_cpus);
+		/* Never wait here: the callback also takes update_lock. */
+		if (hrtimer_is_queued(&sg_policy->retry_timer))
+			hrtimer_try_to_cancel(&sg_policy->retry_timer);
+	}
+#endif
+}
+
 static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 				unsigned int next_freq)
 {
@@ -156,7 +174,8 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 	}
 
 	WRITE_ONCE(sg_policy->next_freq, next_freq);
-	sg_policy->last_freq_update_time = time;
+	WRITE_ONCE(sg_policy->last_freq_update_time, time);
+	sugov_cancel_retry(sg_policy);
 
 	if (actual_freq) {
 		policy->cur = actual_freq;
@@ -167,24 +186,24 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 	}
 }
 
-/**
- * get_next_freq - Compute a new frequency for a given cpufreq policy.
- * @sg_policy: schedutil policy object to compute the new frequency for.
- * @util: CPU performance request including headroom and limits.
- * @max: CPU capacity.
- *
- * Resolve the request to a driver-supported frequency within policy limits.
- */
-static unsigned int get_next_freq(struct sugov_policy *sg_policy,
-				  unsigned long util, unsigned long max)
+static unsigned int sugov_raw_freq(struct cpufreq_policy *policy,
+				   unsigned long util, unsigned long max)
 {
-	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned int freq = policy->cpuinfo.max_freq;
 
 	/* Non-invariant utilization must be able to request a higher OPP. */
 	if (!arch_scale_freq_invariant())
 		freq = map_util_perf(policy->cur);
-	freq = map_util_freq(util, freq, max);
+	return map_util_freq(util, freq, max);
+}
+
+/* Resolve the request to a driver-supported frequency within policy limits. */
+static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+				  unsigned long util, unsigned long max)
+{
+	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned int freq = sugov_raw_freq(policy, util, max);
+
 	trace_sugov_next_freq(policy->cpu, util, max, freq);
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
@@ -257,11 +276,24 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 		       sg_cpu->iowait_boost_max);
 }
 
+static unsigned long sugov_cpu_perf(struct rq *rq, unsigned long capacity,
+				    unsigned long boost, unsigned long *bw_min,
+				    u64 idle_ns)
+{
+	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
+	unsigned long util = cpu_util_cfs_boost(rq);
+
+	util = effective_cpu_util(rq, util, capacity, &limits, idle_ns);
+	if (bw_min)
+		*bw_min = limits.min;
+
+	return sugov_effective_cpu_perf(max(util, boost), limits);
+}
+
 static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
-	struct cpu_perf_limits limits = uclamp_rq_limits(rq, NULL);
-	unsigned long util, boost;
+	unsigned long boost;
 	s64 elapsed = time - sg_cpu->last_update;
 	u64 idle_ns = 0;
 
@@ -280,12 +312,121 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu, u64 time)
 
 	sg_cpu->max = arch_scale_cpu_capacity(NULL, sg_cpu->cpu);
 	boost = sugov_iowait_apply(sg_cpu, time, sg_cpu->max);
-	util = cpu_util_cfs_boost(rq);
-	util = effective_cpu_util(rq, util, sg_cpu->max, &limits, idle_ns);
-	sg_cpu->bw_min = limits.min;
-
-	return sugov_effective_cpu_perf(max(util, boost), limits);
+	return sugov_cpu_perf(rq, sg_cpu->max, boost, &sg_cpu->bw_min, idle_ns);
 }
+
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+/*
+ * Called under rq->lock after the normal utilization updates. Only inspect
+ * the waking CPU: a hint must not consume an I/O boost, change the DL floor
+ * or repeat a full policy scan on every wakeup.
+ */
+void sugov_wakeup(struct rq *rq)
+{
+	unsigned int cpu = cpu_of(rq);
+	struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
+	struct sugov_policy *sg_policy;
+	struct cpufreq_policy *policy;
+	unsigned long util, capacity;
+	s64 elapsed, delay;
+	u64 time = rq_clock(rq);
+
+	/* Pair with the hook's RCU publication before reading sg_policy. */
+	if (smp_load_acquire(&per_cpu(cpufreq_update_util_data, cpu)) !=
+	    &sg_cpu->update_util)
+		return;
+
+	sg_policy = sg_cpu->sg_policy;
+	policy = sg_policy->policy;
+
+	/* Avoid a second policy lock on the common unrestricted wakeup. */
+	elapsed = time - READ_ONCE(sg_policy->last_freq_update_time);
+	if (!READ_ONCE(sg_policy->tunables->up_rate_retry) ||
+	    READ_ONCE(sg_policy->next_freq) >= READ_ONCE(policy->max) ||
+	    elapsed >= READ_ONCE(sg_policy->up_rate_delay_ns) ||
+	    (policy->fast_switch_enabled &&
+	     !cpufreq_can_do_remote_dvfs(policy)))
+		return;
+
+	raw_spin_lock(&sg_policy->update_lock);
+	elapsed = time - sg_policy->last_freq_update_time;
+	delay = sg_policy->up_rate_delay_ns - elapsed;
+	if (elapsed < 0 || delay <= 0 ||
+	    !READ_ONCE(sg_policy->tunables->up_rate_retry) ||
+	    !sg_policy->next_freq || sg_policy->next_freq >= policy->max ||
+	    cpumask_test_cpu(cpu, &sg_policy->retry_cpus))
+		goto out;
+
+	capacity = arch_scale_cpu_capacity(NULL, cpu);
+	util = sugov_cpu_perf(rq, capacity, 0, NULL, 0);
+	if (sugov_raw_freq(policy, util, capacity) <= sg_policy->next_freq)
+		goto out;
+
+	/* Later wakes share the same deadline, never postpone it. */
+	if (cpumask_empty(&sg_policy->retry_cpus))
+		hrtimer_start(&sg_policy->retry_timer, ns_to_ktime(delay),
+			      HRTIMER_MODE_REL_PINNED);
+	cpumask_set_cpu(cpu, &sg_policy->retry_cpus);
+out:
+	raw_spin_unlock(&sg_policy->update_lock);
+}
+
+static enum hrtimer_restart sugov_retry_up(struct hrtimer *timer)
+{
+	struct sugov_policy *sg_policy =
+		container_of(timer, struct sugov_policy, retry_timer);
+	struct cpufreq_policy *policy = sg_policy->policy;
+	unsigned long util = 0, capacity = 1;
+	unsigned int cpu, next_f;
+	s64 delta_ns;
+	u64 time;
+
+	raw_spin_lock(&sg_policy->update_lock);
+	/* An old callback can race cancellation followed by a new wakeup. */
+	if (hrtimer_is_queued(timer) || cpumask_empty(&sg_policy->retry_cpus))
+		goto out;
+
+	/* Use the same clock as rq_clock(), not the hrtimer's absolute time. */
+	time = sched_clock_cpu(policy->cpu);
+	delta_ns = time - sg_policy->last_freq_update_time;
+	if (!READ_ONCE(sg_policy->tunables->up_rate_retry) ||
+	    delta_ns < sg_policy->up_rate_delay_ns ||
+	    sg_policy->need_freq_update ||
+	    sg_policy->next_freq >= policy->max ||
+	    (policy->fast_switch_enabled &&
+	     !cpufreq_can_do_remote_dvfs(policy)))
+		goto clear;
+
+	/* Recheck demand after sleeps, migrations and clamp changes. */
+	for_each_cpu(cpu, &sg_policy->retry_cpus) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned long demand, cap;
+
+		if (!READ_ONCE(rq->cfs.h_nr_runnable))
+			continue;
+		cap = arch_scale_cpu_capacity(NULL, cpu);
+		demand = sugov_cpu_perf(rq, cap, 0, NULL, 0);
+		if (demand * capacity > util * cap) {
+			util = demand;
+			capacity = cap;
+		}
+	}
+
+	if (sugov_raw_freq(policy, util, capacity) <= sg_policy->next_freq)
+		goto clear;
+
+	next_f = get_next_freq(sg_policy, util, capacity);
+	if (next_f > sg_policy->next_freq)
+		sugov_update_commit(sg_policy, time, next_f);
+	else if (next_f < sg_policy->next_freq)
+		sg_policy->cached_raw_freq = UINT_MAX;
+clear:
+	cpumask_clear(&sg_policy->retry_cpus);
+out:
+	raw_spin_unlock(&sg_policy->update_lock);
+	return HRTIMER_NORESTART;
+}
+#endif
 
 #ifdef CONFIG_NO_HZ_COMMON
 static bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu)
@@ -441,7 +582,9 @@ static void sugov_update_rate_limits(struct sugov_policy *sg_policy)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
-	sg_policy->up_rate_delay_ns = up;
+	if (sg_policy->up_rate_delay_ns != up)
+		sugov_cancel_retry(sg_policy);
+	WRITE_ONCE(sg_policy->up_rate_delay_ns, up);
 	sg_policy->down_rate_delay_ns = down;
 	sg_policy->min_rate_limit_ns = min(up, down);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
@@ -520,6 +663,38 @@ static ssize_t iowait_boost_enable_store(struct gov_attr_set *attr_set,
 	return count;
 }
 
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+static ssize_t up_rate_retry_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(tunables->up_rate_retry));
+}
+
+static ssize_t up_rate_retry_store(struct gov_attr_set *attr_set,
+				   const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
+	bool enable;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	WRITE_ONCE(tunables->up_rate_retry, enable);
+	if (!enable) {
+		list_for_each_entry(sg_policy, &attr_set->policy_list,
+				    tunables_hook) {
+			raw_spin_lock_irq(&sg_policy->update_lock);
+			sugov_cancel_retry(sg_policy);
+			raw_spin_unlock_irq(&sg_policy->update_lock);
+		}
+	}
+	return count;
+}
+
+static struct governor_attr up_rate_retry = __ATTR_RW(up_rate_retry);
+#endif
 static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
 static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
 static struct governor_attr iowait_boost_enable = __ATTR_RW(iowait_boost_enable);
@@ -528,6 +703,9 @@ static struct attribute *sugov_attributes[] = {
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
 	&iowait_boost_enable.attr,
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+	&up_rate_retry.attr,
+#endif
 	NULL
 };
 
@@ -558,6 +736,11 @@ static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
 
 	sg_policy->policy = policy;
 	raw_spin_lock_init(&sg_policy->update_lock);
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+	hrtimer_init(&sg_policy->retry_timer, CLOCK_MONOTONIC,
+		     HRTIMER_MODE_REL);
+	sg_policy->retry_timer.function = sugov_retry_up;
+#endif
 	return sg_policy;
 }
 
@@ -654,6 +837,7 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
 	cached->iowait_boost_enable = tunables->iowait_boost_enable;
+	cached->up_rate_retry = tunables->up_rate_retry;
 }
 
 static void sugov_clear_global_tunables(void)
@@ -674,6 +858,7 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
 	tunables->up_rate_limit_us = cached->up_rate_limit_us;
 	tunables->down_rate_limit_us = cached->down_rate_limit_us;
 	tunables->iowait_boost_enable = cached->iowait_boost_enable;
+	tunables->up_rate_retry = cached->up_rate_retry;
 }
 
 static int sugov_init(struct cpufreq_policy *policy)
@@ -731,6 +916,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->iowait_boost_enable = false;
+	tunables->up_rate_retry = true;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
@@ -837,6 +1023,13 @@ static void sugov_stop(struct cpufreq_policy *policy)
 
 	synchronize_sched();
 
+#ifdef HAVE_SUGOV_UP_RATE_RETRY
+	/* Drain the last potential producer of IRQ work before its consumer. */
+	hrtimer_cancel(&sg_policy->retry_timer);
+	raw_spin_lock_irq(&sg_policy->update_lock);
+	cpumask_clear(&sg_policy->retry_cpus);
+	raw_spin_unlock_irq(&sg_policy->update_lock);
+#endif
 	if (!policy->fast_switch_enabled) {
 		irq_work_sync(&sg_policy->irq_work);
 		kthread_cancel_work_sync(&sg_policy->work);

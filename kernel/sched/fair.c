@@ -5907,7 +5907,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 {
 	struct cfs_rq *cfs_rq;
 	struct sched_entity *se = &p->se;
-	bool prefer_idle = schedtune_prefer_idle(p) > 0;
+	bool wakeup = flags & ENQUEUE_WAKEUP;
 #ifdef CONFIG_SMP
 	int task_new = flags & ENQUEUE_WAKEUP_NEW;
 #endif
@@ -5941,8 +5941,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 #ifdef CONFIG_SMP
 		schedtune_enqueue_task(p, cpu_of(rq));
 #endif
-		hrtick_update(rq);
-		return;
+		goto done;
 	}
 
 	/*
@@ -5950,7 +5949,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * utilization updates, so do it here explicitly with the IOWAIT flag
 	 * passed.
 	 */
-	if (p->in_iowait && prefer_idle)
+	if (p->in_iowait && schedtune_prefer_idle(p) > 0)
 		cpufreq_update_util(rq, SCHED_CPUFREQ_IOWAIT);
 
 	for_each_sched_entity(se) {
@@ -6041,6 +6040,11 @@ enqueue_throttle:
 	}
 
 #endif /* CONFIG_SMP */
+done:
+	/* Inspect the final demand, including util_est and delayed wakeups. */
+	if (wakeup && uclamp_latency_sensitive(p) &&
+	    !throttled_hierarchy(cfs_rq_of(&p->se)))
+		sugov_wakeup(rq);
 	hrtick_update(rq);
 }
 

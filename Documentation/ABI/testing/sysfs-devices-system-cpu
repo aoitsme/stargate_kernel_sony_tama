@@ -144,6 +144,20 @@ Description:	Discover and change clock speed of CPUs
 		to learn how to control the knobs.
 
 
+What:		/sys/devices/system/cpu/cpufreq/policyX/schedutil/up_rate_retry
+		/sys/devices/system/cpu/cpufreq/schedutil/up_rate_retry
+Date:		December 2026
+Description:	Enable (1, default) or disable (0) a one-shot retry when a
+		latency-sensitive CFS wakeup needs a higher frequency during
+		up_rate_limit_us. The timer is shared by all CPUs in a policy.
+		At expiry schedutil checks runnable demand and the current
+		clamps again. The retry can only raise the target frequency.
+
+		Available with high-resolution timers, UCLAMP_TASK_GROUP and
+		PELT builds without SCHED_WALT. The latency-sensitive hint
+		comes from cpu.uclamp.latency_sensitive in the CPU cgroup.
+		Drivers with global governor tunables use the second path.
+
 What:		/sys/devices/system/cpu/cpu#/cpufreq/freqdomain_cpus
 Date:		June 2013
 Contact:	linux-pm@vger.kernel.org
