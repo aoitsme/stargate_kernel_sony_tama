@@ -840,7 +840,10 @@ static int osm_cpufreq_cpu_init(struct cpufreq_policy *policy)
 		goto err;
 	}
 
-	policy->cpuinfo.transition_latency = MIN_RATE_LIMIT_US;
+	policy->cpuinfo.transition_latency = MIN_RATE_LIMIT_US * NSEC_PER_USEC;
+	/* Allow the full settling window between schedutil requests. */
+	policy->up_transition_delay_us = MAX_RATE_LIMIT_US;
+	policy->down_transition_delay_us = MAX_RATE_LIMIT_US;
 	policy->driver_data = c;
 
 	cpumask_copy(policy->cpus, &c->related_cpus);
