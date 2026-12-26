@@ -132,6 +132,7 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 {
 	struct cpufreq_policy *policy = sg_policy->policy;
 	bool forced = sg_policy->need_freq_update;
+	unsigned int actual_freq = 0;
 
 	sg_policy->need_freq_update = false;
 	if (sg_policy->next_freq == next_freq)
@@ -144,16 +145,22 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 		return;
 	}
 
+	if (policy->fast_switch_enabled) {
+		actual_freq = cpufreq_driver_fast_switch(policy, next_freq);
+		if (!actual_freq) {
+			/* The same target must remain eligible for a retry. */
+			sg_policy->cached_raw_freq = UINT_MAX;
+			sg_policy->need_freq_update = forced;
+			return;
+		}
+	}
+
 	WRITE_ONCE(sg_policy->next_freq, next_freq);
 	sg_policy->last_freq_update_time = time;
 
-	if (policy->fast_switch_enabled) {
-		next_freq = cpufreq_driver_fast_switch(policy, next_freq);
-		if (!next_freq)
-			return;
-
-		policy->cur = next_freq;
-		trace_cpu_frequency(next_freq, smp_processor_id());
+	if (actual_freq) {
+		policy->cur = actual_freq;
+		trace_cpu_frequency(actual_freq, smp_processor_id());
 	} else if (!sg_policy->work_in_progress) {
 		sg_policy->work_in_progress = true;
 		sched_irq_work_queue(&sg_policy->irq_work);
