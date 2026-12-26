@@ -809,6 +809,13 @@ static void roccet_launch_update(struct sock *sk, u32 acked)
 
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 
+	/* A restart can leave the window at or above ssthresh. */
+	if (!tcp_in_slow_start(tp)) {
+		ca->state = ORBITER;
+		ca->epoch_start = 0;
+		return;
+	}
+
 	/* LAUNCH: Detect an exit point for tcp slow start
 	 * in networks with large buffers of multiple BDP
 	 * Like in cellular networks (5G, ...).
@@ -818,7 +825,6 @@ static void roccet_launch_update(struct sock *sk, u32 acked)
 	 */
 	if ((ca->curr_srrtt > sr_rtt_upper_bound &&
 	     get_ack_rate_diff(ca) <= ack_rate_diff_ss) ||
-	     !tcp_in_slow_start(tp) ||
 	    (!tcp_is_cwnd_limited(sk) && ca->initial_limit_reached)) {
 		u32 new_cwnd;
 
@@ -1142,13 +1148,21 @@ static void roccet_handle_state_transitions(struct sock *sk,
 	}
 }
 
-static void roccet_cwnd_event_tx_start(struct sock *sk)
+static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
-	struct tcp_sock *tp = tcp_sk(sk);
 	u32 now = tcp_jiffies32;
-	enum roccet_state prev_state = ca->state;
 	s32 delta;
+
+	if (event == CA_EVENT_CWND_RESTART) {
+		/* tcp_cwnd_restart() sets cwnd and ssthresh after this event. */
+		roccet_reset(sk, ca);
+		ca->initial_limit_reached = false;
+		return;
+	}
+
+	if (event != CA_EVENT_TX_START)
+		return;
 
 	delta = now - tcp_sk(sk)->lsndtime;
 
@@ -1160,26 +1174,6 @@ static void roccet_cwnd_event_tx_start(struct sock *sk)
 		if (after(ca->epoch_start, now))
 			ca->epoch_start = now;
 	}
-
-	/* After idle periods, go into LAUNCH with slow start.
-	 * We are not idle if packets are outstanding (e.g. RTO retransmit),
-	 * see tcp_slow_start_after_idle_check().
-	 */
-	if (!tp->packets_out &&
-	    READ_ONCE(sysctl_tcp_slow_start_after_idle) &&
-	    delta >= inet_csk(sk)->icsk_rto) {
-		tp->snd_ssthresh = tp->snd_cwnd;
-		tp->snd_cwnd = min_t(u32, TCP_INIT_CWND, tp->snd_cwnd_clamp);
-		ca->state = LAUNCH;
-	}
-
-	roccet_handle_state_transitions(sk, prev_state, jiffies_to_usecs(now));
-}
-
-static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
-{
-	if (event == CA_EVENT_TX_START)
-		roccet_cwnd_event_tx_start(sk);
 }
 
 /* Handle different loss-states and perform adequate cwnd reductions.
