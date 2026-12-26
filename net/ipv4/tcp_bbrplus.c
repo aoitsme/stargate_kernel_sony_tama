@@ -87,12 +87,20 @@ enum bbr_mode {
 struct bbr {
 	u32 min_rtt_us;		  /* min RTT in min_rtt_win_sec window */
 	u32 min_rtt_stamp;	  /* timestamp of min_rtt_us */
-	u32 probe_rtt_done_stamp; /* end time for BBR_PROBE_RTT mode */
 	struct minmax bw;	/* Max recent delivery rate in pkts/uS << 24 */
 	u32 rtt_cnt;		/* count of packet-timed rounds elapsed */
 	u32 next_rtt_delivered; /* scb->tx.delivered at end of round */
-	struct skb_mstamp cycle_mstamp; /* time of this cycle phase start */
-	u32 mode : 3,			/* current bbr_mode in state machine */
+	/* PROBE_BW starts only after full_bw detection is complete. Each
+	 * entry starts a fresh cycle, including on return from PROBE_RTT.
+	 */
+	union {
+		struct skb_mstamp cycle_mstamp;
+		struct {
+			u32 full_bw;	/* recent bw during Startup */
+			u32 probe_rtt_done_stamp; /* end of PROBE_RTT */
+		};
+	};
+	u32 mode : 2,			/* current bbr_mode in state machine */
 	    prev_ca_state : 3,		/* CA state on previous ACK */
 	    packet_conservation : 1,	/* use packet conservation? */
 	    restore_cwnd : 1,	      /* decided to revert cwnd to old value */
@@ -100,32 +108,27 @@ struct bbr {
 	    cycle_len : 4,	      /* phases in this PROBE_BW gain cycle */
 	    idle_restart : 1,	      /* restarting after idle? */
 	    probe_rtt_round_done : 1, /* a BBR_PROBE_RTT round at 4 pkts? */
-	    unused : 8,
 	    lt_is_sampling : 1,	 /* taking long-term ("LT") samples now? */
-	    lt_rtt_cnt : 7,	 /* round trips in long-term interval */
-	    lt_use_bw : 1;	 /* use lt_bw as our bw estimate? */
+	    lt_rtt_cnt : 6,	 /* round trips in long-term interval */
+	    lt_use_bw : 1,	 /* use lt_bw as our bw estimate? */
+	    pacing_gain : 10;	 /* current gain for setting pacing rate */
 	u32 lt_bw;		 /* LT est delivery rate in pkts/uS << 24 */
 	u32 lt_last_delivered;	 /* LT intvl start: tp->delivered */
 	u32 lt_last_stamp;	 /* LT intvl start: tp->delivered_mstamp */
 	u32 lt_last_lost;	 /* LT intvl start: tp->lost */
-	u32 pacing_gain : 10,	 /* current gain for setting pacing rate */
-	    cwnd_gain : 10,	 /* current gain for setting cwnd */
-	    full_bw_reached : 1, /* reached full bw in Startup? */
-	    full_bw_cnt : 2,	 /* number of rounds without large bw gains */
-	    cycle_idx : 3,	 /* current index in pacing_gain cycle array */
-	    has_seen_rtt : 1,	 /* have we seen an RTT sample yet? */
-	    unused_b : 5;
 	u32 prior_cwnd; /* prior cwnd upon entering loss recovery */
-	u32 full_bw;	/* recent bw, to estimate if pipe is full */
 	/* For tracking ACK aggregation: */
 	struct skb_mstamp ack_epoch_mstamp;
 	/* start of ACK sampling epoch */
 	u16 extra_acked[2];
 	/* max excess data ACKed in epoch */
 	u32 ack_epoch_acked : 20,     /* packets (S)ACKed in sampling epoch */
-	    extra_acked_win_rtts : 5, /* age of extra_acked, in round trips */
+	    extra_acked_win_rtts : 4, /* age of extra_acked, in round trips */
 	    extra_acked_win_idx : 1,  /* current index in extra_acked array */
-	    unused1 : 6;
+	    full_bw_reached : 1, /* reached full bw in Startup? */
+	    full_bw_cnt : 2,	 /* number of rounds without large bw gains */
+	    cycle_idx : 3,	 /* current index in pacing_gain cycle array */
+	    has_seen_rtt : 1;	 /* have we seen an RTT sample yet? */
 };
 
 #define CYCLE_LEN 8 /* number of phases in a pacing gain cycle */
@@ -195,7 +198,7 @@ static const u32 bbr_lt_bw_max_rtts = 48;
 
 /* Gain factor for adding extra_acked to target cwnd: */
 static const int bbr_extra_acked_gain = BBR_UNIT;
-/* Window length of extra_acked window. Max allowed val is 31. */
+/* Window length of extra_acked window. Max allowed val is 15. */
 static const u32 bbr_extra_acked_win_rtts = 10;
 /* Max allowed val for ack_epoch_acked, after which sampling epoch is reset */
 static const u32 bbr_ack_epoch_acked_reset_thresh = 1U << 20;
@@ -224,6 +227,18 @@ static bool bbr_full_bw_reached(const struct sock *sk)
 	return bbr->full_bw_reached;
 }
 
+static u32 bbr_get_cwnd_gain(const struct bbr *bbr)
+{
+	switch (bbr->mode) {
+	case BBR_PROBE_BW:
+		return bbr_cwnd_gain;
+	case BBR_PROBE_RTT:
+		return BBR_UNIT;
+	default:
+		return bbr_high_gain; /* STARTUP and DRAIN */
+	}
+}
+
 static void bbr_set_cycle_idx(struct sock *sk, int cycle_idx)
 {
 	struct bbr *bbr = inet_csk_ca(sk);
@@ -241,14 +256,14 @@ static void bbr_drain_to_target_cycling(struct sock *sk,
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
-	u32 elapsed_us =
-	    skb_mstamp_us_delta(&tp->delivered_mstamp, &bbr->cycle_mstamp);
-	u32 inflight, bw;
+	u32 elapsed_us, inflight, bw;
 
 	if (bbr->mode != BBR_PROBE_BW)
 		return;
 
 	/* Always need to probe for bw before we forget good bw estimate. */
+	elapsed_us = skb_mstamp_us_delta(&tp->delivered_mstamp,
+					 &bbr->cycle_mstamp);
 	if (elapsed_us > bbr->cycle_len * bbr->min_rtt_us) {
 		/* Start a new PROBE_BW probing cycle of [2 to 8] x min_rtt. */
 		bbr->cycle_mstamp = tp->delivered_mstamp;
@@ -660,7 +675,6 @@ static void bbr_reset_startup_mode(struct sock *sk)
 
 	bbr->mode = BBR_STARTUP;
 	bbr->pacing_gain = bbr_high_gain;
-	bbr->cwnd_gain = bbr_high_gain;
 }
 
 static void bbr_reset_probe_bw_mode(struct sock *sk)
@@ -669,7 +683,6 @@ static void bbr_reset_probe_bw_mode(struct sock *sk)
 
 	bbr->mode = BBR_PROBE_BW;
 	bbr->pacing_gain = BBR_UNIT;
-	bbr->cwnd_gain = bbr_cwnd_gain;
 	bbr->cycle_idx = CYCLE_LEN - 1 - prandom_u32_max(bbr_cycle_rand);
 	bbr_advance_cycle_phase(sk); /* flip to next phase of gain cycle */
 }
@@ -886,7 +899,6 @@ static void bbr_check_drain(struct sock *sk, const struct rate_sample *rs)
 	if (bbr->mode == BBR_STARTUP && bbr_full_bw_reached(sk)) {
 		bbr->mode = BBR_DRAIN;		   /* drain queue we created */
 		bbr->pacing_gain = bbr_drain_gain; /* pace slow to drain */
-		bbr->cwnd_gain = bbr_high_gain;	   /* maintain cwnd */
 	} /* fall through to check if in-flight is already small: */
 	if (bbr->mode == BBR_DRAIN &&
 	    tcp_packets_in_flight(tcp_sk(sk)) <=
@@ -918,9 +930,7 @@ static void bbr_update_ack_aggregation(struct sock *sk,
 	    rs->delivered < 0 || rs->interval_us <= 0)
 		return;
 	if (bbr->round_start) {
-		bbr->extra_acked_win_rtts =
-		    min(0x1F, bbr->extra_acked_win_rtts + 1);
-		if (bbr->extra_acked_win_rtts >= bbr_extra_acked_win_rtts) {
+		if (++bbr->extra_acked_win_rtts >= bbr_extra_acked_win_rtts) {
 			bbr->extra_acked_win_rtts = 0;
 			bbr->extra_acked_win_idx =
 			    bbr->extra_acked_win_idx ? 0 : 1;
@@ -991,7 +1001,6 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 	    bbr->mode != BBR_PROBE_RTT) {
 		bbr->mode = BBR_PROBE_RTT; /* dip, drain queue */
 		bbr->pacing_gain = BBR_UNIT;
-		bbr->cwnd_gain = BBR_UNIT;
 		bbr_save_cwnd(sk); /* note cwnd so we can restore it */
 		bbr->probe_rtt_done_stamp = 0;
 	}
@@ -1043,7 +1052,7 @@ static void bbr_main(struct sock *sk, const struct rate_sample *rs)
 
 	bw = bbr_bw(sk);
 	bbr_set_pacing_rate(sk, bw, bbr->pacing_gain);
-	bbr_set_cwnd(sk, rs, rs->acked_sacked, bw, bbr->cwnd_gain);
+	bbr_set_cwnd(sk, rs, rs->acked_sacked, bw, bbr_get_cwnd_gain(bbr));
 }
 
 static void bbr_init(struct sock *sk)
@@ -1074,7 +1083,6 @@ static void bbr_init(struct sock *sk)
 	bbr->full_bw_reached = 0;
 	bbr->full_bw = 0;
 	bbr->full_bw_cnt = 0;
-	bbr->cycle_mstamp.v64 = 0;
 	bbr->cycle_idx = 0;
 	bbr->cycle_len = 0;
 	bbr_reset_lt_bw_sampling(sk);
@@ -1102,7 +1110,9 @@ static u32 bbr_undo_cwnd(struct sock *sk)
 {
 	struct bbr *bbr = inet_csk_ca(sk);
 
-	bbr->full_bw = 0; /* spurious slow-down; reset full pipe detection */
+	/* Spurious slow-down; reset full pipe detection if still active. */
+	if (!bbr_full_bw_reached(sk))
+		bbr->full_bw = 0;
 	bbr->full_bw_cnt = 0;
 	bbr_reset_lt_bw_sampling(sk);
 	return tcp_sk(sk)->snd_cwnd;
@@ -1130,7 +1140,7 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 		info->bbr.bbr_bw_hi = (u32)(bw >> 32);
 		info->bbr.bbr_min_rtt = bbr->min_rtt_us;
 		info->bbr.bbr_pacing_gain = bbr->pacing_gain;
-		info->bbr.bbr_cwnd_gain = bbr->cwnd_gain;
+		info->bbr.bbr_cwnd_gain = bbr_get_cwnd_gain(bbr);
 		*attr = INET_DIAG_BBRINFO;
 		return sizeof(info->bbr);
 	}
@@ -1145,7 +1155,8 @@ static void bbr_set_state(struct sock *sk, u8 new_state)
 		struct rate_sample rs = {.losses = 1};
 
 		bbr->prev_ca_state = TCP_CA_Loss;
-		bbr->full_bw = 0;
+		if (!bbr_full_bw_reached(sk))
+			bbr->full_bw = 0;
 		bbr->round_start = 1; /* treat RTO like end of a round */
 		bbr_lt_bw_sampling(sk, &rs);
 	}
@@ -1169,6 +1180,9 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 static int __init bbr_register(void)
 {
 	BUILD_BUG_ON(sizeof(struct bbr) > ICSK_CA_PRIV_SIZE);
+	BUILD_BUG_ON(bbr_lt_bw_max_rtts > 63);
+	BUILD_BUG_ON(4 * bbr_lt_intvl_min_rtts >= 63);
+	BUILD_BUG_ON(bbr_extra_acked_win_rtts > 15);
 	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
 }
 
