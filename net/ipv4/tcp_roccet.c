@@ -1221,30 +1221,22 @@ static void roccet_state(struct sock *sk, u8 new_state)
 static void roccet_acked(struct sock *sk, const struct ack_sample *sample)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
-	bool after_fast_recovery;
 	u32 delay;
 
 	/* Some calls are for duplicates without timestamps */
 	if (sample->rtt_us < 0)
 		return;
 
-	/* Check if we are right after fast recovery. */
-	after_fast_recovery = ca->epoch_start &&
-			      (s32)(tcp_jiffies32 - ca->epoch_start) < HZ;
-
-	/* If we are not after fast recovery or we are in RTT_PROBE however,
-	 * we want to record every new min-sample.
-	 */
-	if (!after_fast_recovery || ca->state == RTT_PROBE) {
-		/* Get valid sample for roccet */
-		if (sample->rtt_us > 0) {
-			ca->last_rtt = ca->curr_rtt;
-			ca->curr_rtt = sample->rtt_us;
-		}
+	/* Advance ROCCET's EWMA exactly once per fresh RTT sample. */
+	if (sample->rtt_us > 0) {
+		ca->last_rtt = ca->curr_rtt;
+		ca->curr_rtt = sample->rtt_us;
+		update_min_rtt(ca);
+		update_srrtt(ca);
 	}
 
-	/* Otherwise discard delay samples right after fast recovery. */
-	if (after_fast_recovery)
+	/* Only CUBIC's minimum delay uses the epoch filter. */
+	if (ca->epoch_start && (s32)(tcp_jiffies32 - ca->epoch_start) < HZ)
 		return;
 
 	delay = sample->rtt_us;
@@ -1336,13 +1328,6 @@ static void roccet_control(struct sock *sk, const struct rate_sample *rs)
 
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);
-	/* Only update RTT metrics if we have new acks/sacks in order to keep
-	 * EWMA from running multiple times for no new acks.
-	 */
-	if (rs->acked_sacked > 0) {
-		update_min_rtt(ca);
-		update_srrtt(ca);
-	}
 
 	/* Evaluate roccet state */
 	switch (ca->state) {
