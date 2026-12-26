@@ -991,19 +991,20 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
  */
 static u32 roccet_recalc_ssthresh(struct sock *sk)
 {
-	const struct tcp_sock *tp = tcp_sk(sk);
+	struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
 	u32 cwnd = tp->snd_cwnd;
+
+	/* tcp_enter_loss() does not save prior_cwnd on this kernel. */
+	if (ca->state == RTT_PROBE)
+		cwnd = ca->cwnd_before_min_rtt_probe;
+	tp->prior_cwnd = cwnd;
 
 	/* In LAUNCH, we want no reduction on loss/ECN.
 	 * On ECN this is set later on in roccet_state()
 	 */
 	if (ca->state == LAUNCH)
 		return cwnd;
-
-	/* In min RTT probe, use the cwnd before the probe to not undershoot */
-	if (ca->state == RTT_PROBE)
-		cwnd = ca->cwnd_before_min_rtt_probe;
 
 	ca->epoch_start = 0;	/* end of epoch */
 
@@ -1015,6 +1016,22 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 		ca->last_max_cwnd = cwnd;
 
 	return max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+}
+
+static u32 roccet_undo_cwnd(struct sock *sk)
+{
+	const struct tcp_sock *tp = tcp_sk(sk);
+	struct roccettcp *ca = inet_csk_ca(sk);
+	u32 cwnd = min(tp->prior_cwnd, tp->snd_cwnd_clamp);
+
+	/* Keep probing at the smaller window until refill. */
+	if (ca->state == RTT_PROBE) {
+		ca->cwnd_before_min_rtt_probe = max(ca->cwnd_before_min_rtt_probe,
+						    cwnd);
+		return tp->snd_cwnd;
+	}
+
+	return max(tp->snd_cwnd, cwnd);
 }
 
 /* Handle a recovery event and return the new cwnd.
@@ -1377,7 +1394,7 @@ static struct tcp_congestion_ops roccet_tcp __read_mostly = {
 	.init = roccet_init,
 	.ssthresh = roccet_recalc_ssthresh,
 	.set_state = roccet_state,
-	.undo_cwnd = tcp_reno_undo_cwnd,
+	.undo_cwnd = roccet_undo_cwnd,
 	.cwnd_event = roccet_cwnd_event,
 	.pkts_acked = roccet_acked,
 	.cong_control = roccet_control,
