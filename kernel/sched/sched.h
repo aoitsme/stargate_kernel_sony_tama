@@ -3438,6 +3438,8 @@ static inline unsigned long cpu_util_cfs_boost(struct rq *rq)
 	return util;
 }
 
+void pelt_decay_idle(u64 idle_ns, unsigned long *util, unsigned long *irq);
+
 /*
  * Return busy time independently of the performance requested by tasks.
  * When supplied, @limits contains the current or predicted rq clamps.
@@ -3445,10 +3447,15 @@ static inline unsigned long cpu_util_cfs_boost(struct rq *rq)
  */
 static inline unsigned long
 effective_cpu_util(struct rq *rq, unsigned long util_cfs,
-		   unsigned long capacity, struct cpu_perf_limits *limits)
+		   unsigned long capacity, struct cpu_perf_limits *limits,
+		   u64 idle_ns)
 {
 	unsigned long irq = cpu_util_irq(rq);
-	unsigned long util;
+	unsigned long util = util_cfs + cpu_util_rt(rq) + cpu_util_dl(rq);
+
+	/* Only measured demand decays, never clamps or DL reservations. */
+	if (idle_ns)
+		pelt_decay_idle(idle_ns, &util, &irq);
 
 	if (limits) {
 		unsigned long floor = irq + cpu_bw_dl(rq);
@@ -3458,7 +3465,6 @@ effective_cpu_util(struct rq *rq, unsigned long util_cfs,
 	}
 
 	/* The task clock excludes IRQ time. Scale the load to the time left. */
-	util = util_cfs + cpu_util_rt(rq) + cpu_util_dl(rq);
 	if (unlikely(irq >= capacity || util >= capacity))
 		return capacity;
 	if (irq)

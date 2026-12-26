@@ -69,6 +69,19 @@ static u64 decay_load(u64 val, u64 n)
 	return val;
 }
 
+/* Project a tickless CPU's demand without modifying the remote runqueue. */
+void pelt_decay_idle(u64 idle_ns, unsigned long *util, unsigned long *irq)
+{
+	/* One PELT period is 1024 units of 1024 ns. */
+	u64 periods = idle_ns >> 20;
+
+	if (!periods)
+		return;
+	*util = decay_load(*util, periods);
+	if (*irq)
+		*irq = decay_load(*irq, periods);
+}
+
 static u32 __accumulate_pelt_segments(u64 periods, u32 d1, u32 d3)
 {
 	u32 c1, c2, c3 = d3; /* y^0 == 1 */
