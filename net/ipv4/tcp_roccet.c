@@ -560,8 +560,8 @@ static void roccet_enter_min_rtt_probe(struct sock *sk, u32 now)
 	ca->probe_min_rtt_until = now + interval;
 	ca->cwnd_before_min_rtt_probe = tp->snd_cwnd;
 
-	/* Reduce the cwnd to drain the buffer for probing. */
-	tp->snd_cwnd = min(probe_cwnd, tp->snd_cwnd_clamp);
+	/* The probe floor must not increase an already small window. */
+	tp->snd_cwnd = min3(probe_cwnd, tp->snd_cwnd, tp->snd_cwnd_clamp);
 
 	/* Reset current min RTT to allow probing for
 	 * a new lower and higher minimum RTT.
